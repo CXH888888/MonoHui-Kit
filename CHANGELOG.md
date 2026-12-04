@@ -8,6 +8,26 @@
 
 ---
 
+## [v4.2.7] - 2026-12-04
+
+> 4.2.5 / 4.2.6 是同一处修复的中间验证版本，内容合并到本条。
+
+### 修复
+- **关闭主窗口后再点 Dock / 菜单栏，会开出两个主窗口**：`open -a` 触发的是 `kAEOpenApplication`，SwiftUI 的 `WindowGroup` 收到同一次事件后会补建一个窗口，而 `applicationShouldHandleReopen` 里的 `showMainWindow()` 也在同一时刻新建一个，两者谁先谁后没有保证。改为：找不到主窗口时先让出 6 帧（0.12s × 6）等 SwiftUI 建，等不到才由 AppDelegate 兜底创建
+- 新增 `enforceSingleMainWindow()`：兜底创建的窗口打上 `MainWindowFallback` 标识，在窗口成为 key、兜底创建后、启动 1.5s 各扫一次，一旦发现两个主窗口就关掉多余的那份（优先保留当前 key 的、其次 SwiftUI 自己创建的）
+- 新增调试入口 `--selftest-window`：关掉全部主窗口 → 连续唤起两次 → 统计可见主窗口数，结果写入日志。实测输出「可见主窗口数量 = 1」
+
+---
+
+## [v4.2.4] - 2026-12-04
+
+### 修复
+- **开机自启会弹出两个一模一样的主窗口**：登录项拉起时系统会补发一次 reopen，走 `applicationShouldHandleReopen` → `showMainWindow`。此时 SwiftUI `WindowGroup` 的窗口已建好但还没 `orderFront`（`isVisible` 为 false），旧版 `findMainWindow` 因此判定「没有主窗口」，又新建一个——等 SwiftUI 那个显示出来就变成两个。现在 `findMainWindow` 在找不到可见窗口时会退而复用已存在的主窗口，不再新建
+- **登录自启时主窗口仍会弹出来**：原来只在 `didFinishLaunching` +0.1s 关一轮窗口，冷启动时 `WindowGroup` 的窗口往往晚于这个时间才建出来，关了个空。改为进入 3 秒抑制期（0.15s 轮询关闭 normal 层窗口），期间也忽略 reopen 请求
+- 关闭「文件 > 新建窗口」（⌘N）并设置 `NSQuitAlwaysKeepsWindows=false`，避免再开出第二份界面 / 重启后被系统恢复出重复窗口
+
+---
+
 ## [v4.2.3] - 2026-11-04
 
 ### 变更

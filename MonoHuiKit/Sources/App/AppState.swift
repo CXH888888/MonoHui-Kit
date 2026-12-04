@@ -214,6 +214,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // 调试入口：窗口去重自测。
+        // 关掉全部主窗口 → 用 /usr/bin/open 触发一次真实的 reopen → 统计可见主窗口数。
+        // 正常结果应为 1。用于验证「关闭主窗口后点 Dock / 菜单栏会不会开出两个窗口」。
+        if args.contains("--selftest-window") {
+            scheduleWindowSelfTest()
+        }
+
         // 服务菜单启动的新进程：如果主进程已运行，转发请求并退出，避免多进程冲突
         if isLaunchedByServiceMenu {
             if ServiceBridge.tryForwardToMain(module: module, args: moduleArgs, urls: urls) {
@@ -312,12 +319,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            // 登录项自启：关掉 WindowGroup 默认弹出的主窗口，驻留菜单栏，不抢占前台
+            // 登录项自启：关掉 WindowGroup 默认弹出的主窗口，驻留菜单栏，不抢占前台。
+            // 不能只在这里关一次：冷启动时 SwiftUI 的 WindowGroup 窗口常常晚于
+            // didFinishLaunching 才建出来，+0.1s 这一轮会关空，窗口随后照样出现。
+            // 所以进入一个短抑制期，期间任何主窗口一出现就关掉（见 beginLoginWindowSuppression）。
             if isLoginAutoLaunch {
-                NSApp.setActivationPolicy(.accessory)
-                for window in NSApplication.shared.windows where window.level == .normal {
-                    window.close()
-                }
+                self.beginLoginWindowSuppression()
                 return
             }
             NSApp.activate(ignoringOtherApps: true)
@@ -371,6 +378,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if shelfEnabled {
                 ShelfPanelController.shared.enable()
                 AppLog.shared.log("中转站面板已恢复", category: "Shelf")
+            }
+        }
+
+        // 启动收尾：SwiftUI 的 WindowGroup 窗口通常在 1 秒内建好，
+        // 这里再扫一次，确保屏上只有一个主窗口（登录自启时抑制期未过，会自动跳过）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.enforceSingleMainWindow()
+        }
+    }
+
+    // MARK: - 登录自启的窗口抑制
+
+    /// 抑制期内不显示主窗口。nil 表示不在抑制期。
+    private var suppressMainWindowUntil: Date?
+    private var suppressTimer: Timer?
+
+    /// 登录项自启后进入 3 秒抑制期。
+    ///
+    /// 需要抑制期而不是「关一次窗口」的两个原因：
+    /// 1. SwiftUI 的 WindowGroup 窗口在冷启动时常常晚于 didFinishLaunching 才建出来，
+    ///    在 +0.1s 关一轮会关空，窗口随后自己冒出来——观感就是「开机自动弹主窗口」。
+    /// 2. 系统在登录时还会补发 reopen，走 applicationShouldHandleReopen → showMainWindow。
+    ///    此时 SwiftUI 的窗口可能尚未 isVisible，findMainWindow 找不到就新建一个，
+    ///    结果是 SwiftUI 一个窗口 + 代码新建一个窗口 = 开机看到两个窗口。
+    ///
+    /// 用定时轮询而不是窗口通知：AppKit 没有「窗口上屏」的公开通知，
+    /// 轮询 0.15s 一次代价可忽略，且能稳定覆盖 SwiftUI 迟到的窗口。
+    private func beginLoginWindowSuppression() {
+        NSApp.setActivationPolicy(.accessory)
+        suppressMainWindowUntil = Date().addingTimeInterval(3)
+        closeNormalLevelWindows()
+
+        suppressTimer?.invalidate()
+        suppressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            guard let until = self.suppressMainWindowUntil, Date() < until else {
+                timer.invalidate()
+                self.suppressTimer = nil
+                self.suppressMainWindowUntil = nil
+                AppLog.shared.log("登录自启抑制期结束（后续可正常唤起主窗口）", category: "App")
+                return
+            }
+            self.closeNormalLevelWindows()
+        }
+    }
+
+    /// 关闭所有 normal 层窗口（主窗口）。中转站面板 / 横条 / 交互弹窗层级不同，不受影响。
+    private func closeNormalLevelWindows() {
+        for window in NSApplication.shared.windows where window.level == .normal {
+            window.close()
+        }
+    }
+
+    // MARK: - 窗口去重自测（--selftest-window）
+
+    /// 复现「主窗口全关 → 再次唤起」这条最容易出现重复窗口的路径，并统计结果。
+    private func scheduleWindowSelfTest() {
+        AppLog.shared.log("[Selftest] 开始窗口去重自测", category: "App")
+        // 直接执行二进制时没有 AppleEvent，会被当成登录自启进入抑制期；
+        // 自测要测的是 reopen 路径，先把抑制状态清掉。
+        suppressMainWindowUntil = nil
+        suppressTimer?.invalidate()
+        suppressTimer = nil
+        NSApp.setActivationPolicy(.regular)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            self.closeNormalLevelWindows()
+            AppLog.shared.log("[Selftest] 已关闭全部主窗口，0.6s 后连续唤起两次", category: "App")
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                self.showMainWindow()
+                AppLog.shared.log("[Selftest] 第一次唤起完成", category: "App")
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    self.showMainWindow()
+                    AppLog.shared.log("[Selftest] 第二次唤起完成，等待 1.5s 后统计", category: "App")
+
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        let visible = self.mainWindowCandidates().filter { $0.isVisible }
+                        AppLog.shared.log(
+                            "[Selftest] 连续唤起两次后可见主窗口数量 = \(visible.count)（期望 1）",
+                            category: "App",
+                            level: visible.count == 1 ? .success : .error
+                        )
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+                    }
+                }
             }
         }
     }
@@ -465,8 +563,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showMainWindow()
     }
 
+    /// AppDelegate 兜底创建的主窗口标识。用来和 SwiftUI WindowGroup 的窗口区分——
+    /// 两者同时在屏上，就是用户看到的「两个主窗口」。
+    private static let fallbackWindowID = "MainWindowFallback"
+
     /// 激活 App 并显示主窗口：已有则置前（含最小化还原），没有则新建
     private func showMainWindow() {
+        // 登录自启的抑制期内忽略一切「显示主窗口」请求（含系统补发的 reopen），
+        // 否则会与 SwiftUI 自己创建的窗口叠成两个。
+        if let until = suppressMainWindowUntil, Date() < until {
+            AppLog.shared.log("登录自启抑制期内忽略主窗口请求", category: "App")
+            return
+        }
+
         if NSApp.isHidden { NSApp.unhide(nil) }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -474,30 +583,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let window = findMainWindow() {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+            enforceSingleMainWindow()
             return
         }
-        createMainWindow()
+
+        // 一个主窗口都没有时**不能立刻新建**。
+        // `open -a` / 点 Dock 图标触发的是 kAEOpenApplication，SwiftUI 的 WindowGroup
+        // 收到同一次事件后也会补建一个窗口，它和这里谁先谁后没有任何保证。
+        // 先让出几帧给 SwiftUI，等不到再自己兜底——否则就是两个窗口。
+        requestMainWindowCreation(retries: 6)
     }
 
-    /// 查找主窗口：normal 层级且可见（或最小化到 Dock），排除中转站面板/横条/交互弹窗
-    private func findMainWindow() -> NSWindow? {
-        NSApp.windows.first { window in
-            guard window.isVisible || window.isMiniaturized else { return false }
+    /// 等 SwiftUI 把 WindowGroup 的窗口建出来；超时仍没有才由 AppDelegate 兜底创建。
+    private func requestMainWindowCreation(retries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            if let window = self.findMainWindow() {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+                self.enforceSingleMainWindow()
+                return
+            }
+            if retries > 0 {
+                self.requestMainWindowCreation(retries: retries - 1)
+            } else {
+                AppLog.shared.log("SwiftUI 未创建主窗口，由 AppDelegate 兜底创建", category: "App")
+                self.createMainWindow()
+            }
+        }
+    }
+
+    /// 所有「主窗口候选」：normal 层级，排除中转站面板 / 横条 / 交互弹窗
+    private func mainWindowCandidates() -> [NSWindow] {
+        NSApp.windows.filter { window in
             guard window.level == .normal else { return false }
             let id = window.identifier?.rawValue ?? ""
             return id != "ShelfPanel" && id != "ShelfMinimizedPanel" && id != "InteractivePopup"
         }
     }
 
+    /// 查找主窗口：normal 层级，排除中转站面板/横条/交互弹窗。
+    ///
+    /// 优先返回可见（或最小化到 Dock）的；一个都没有时**退而复用已存在但尚未显示的主窗口**，
+    /// 而不是直接判定「没有主窗口」。冷启动/登录自启时 SwiftUI 的 WindowGroup 窗口
+    /// 往往已经建好但还没 orderFront，`isVisible` 仍是 false；旧实现会因此再建一个，
+    /// 等 SwiftUI 那个显示出来就变成两个窗口。
+    private func findMainWindow() -> NSWindow? {
+        let candidates = mainWindowCandidates()
+        return candidates.first { $0.isVisible || $0.isMiniaturized } ?? candidates.first
+    }
+
+    /// 强制「同一时刻最多一个主窗口」。
+    ///
+    /// SwiftUI 的 WindowGroup 与 AppDelegate 的兜底创建是两个独立来源，时序上无法完全排除
+    /// 同时各建一个。这里在窗口成为 key、兜底创建之后各扫一次，多出来的直接关掉。
+    /// 只在常驻主进程执行——服务菜单进程的「主窗口」其实是弹窗，不能动。
+    private func enforceSingleMainWindow() {
+        guard !isLaunchedByServiceMenu else { return }
+        if let until = suppressMainWindowUntil, Date() < until { return }
+
+        let windows = mainWindowCandidates().filter { $0.isVisible || $0.isMiniaturized }
+        guard windows.count > 1 else { return }
+
+        // 保留优先级：当前 key 的 → SwiftUI 自己创建的（无兜底标记）→ 第一个
+        let keeper = windows.first { $0.isKeyWindow }
+            ?? windows.first { $0.identifier?.rawValue != Self.fallbackWindowID }
+            ?? windows[0]
+        for window in windows where window !== keeper {
+            AppLog.shared.log("关闭重复主窗口（保留 \(keeper.identifier?.rawValue ?? "SwiftUI-WindowGroup")）", category: "App")
+            window.close()
+        }
+    }
+
     private func createMainWindow() {
         let hosting = NSHostingController(rootView: ContentView().environment(appState))
         let window = NSWindow(contentViewController: hosting)
+        window.identifier = NSUserInterfaceItemIdentifier(Self.fallbackWindowID)
         window.setContentSize(NSSize(width: 1000, height: 800))
         window.styleMask = [.titled, .fullSizeContentView, .closable, .miniaturizable]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
+        // 不参与窗口状态恢复：重启后由系统恢复出来的窗口会和 WindowGroup 新建的那个重复
+        window.isRestorable = false
         window.center()
         window.makeKeyAndOrderFront(nil)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.enforceSingleMainWindow()
+        }
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
@@ -547,6 +720,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if window.isOpaque || window.backgroundColor != .clear {
                 window.isOpaque = false
                 window.backgroundColor = .clear
+            }
+            // 新窗口拿到 key 时扫一次：如果 SwiftUI 和兜底创建各建了一个，这里收掉多余的那份
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.enforceSingleMainWindow()
             }
         }
     }

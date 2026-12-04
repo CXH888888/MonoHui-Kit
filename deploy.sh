@@ -85,11 +85,16 @@ ARCHIVE_DIR="$ROOT/Build/archive"
 mkdir -p "$ARCHIVE_DIR"
 PREVIOUS_APP=""
 if [ -d "$INSTALL_DIR" ]; then
-    PREVIOUS_APP="$ARCHIVE_DIR/MonoHui-Kit-installed-$(date +%Y%m%d-%H%M%S).app"
+    # 归档名必须以 .app.archived 结尾：目录还叫 *.app 的话，LaunchServices 会把
+    # 这份旧副本也当成可用应用注册，右键「打开方式」里就会出现一串同 id 的旧版本。
+    PREVIOUS_APP="$ARCHIVE_DIR/MonoHui-Kit-installed-$(date +%Y%m%d-%H%M%S).app.archived"
+    LSREG_UNREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    "$LSREG_UNREG" -u "$INSTALL_DIR" 2>/dev/null || true
     if ! mv "$INSTALL_DIR" "$PREVIOUS_APP"; then
         echo "   ❌ 旧版本无法移出 /Applications，中止安装"
         exit 1
     fi
+    "$LSREG_UNREG" -u "$PREVIOUS_APP" 2>/dev/null || true
     touch "$PREVIOUS_APP" 2>/dev/null || true
     echo "   📦 旧版本已归档到 Build/archive"
 fi
@@ -110,9 +115,10 @@ echo "   ✅ 安装完成"
 echo "$NEW_VERSION" > "$VERSION_FILE"
 
 # 归档只保留最近 2 份，更早的移入废纸篓（避免 Build/archive 无限增长）
-OLD_ARCHIVES="$(ls -1dt "$ARCHIVE_DIR"/*.app 2>/dev/null | tail -n +3 || true)"
+OLD_ARCHIVES="$(ls -1dt "$ARCHIVE_DIR"/*.app.archived 2>/dev/null | tail -n +3 || true)"
 if [ -n "$OLD_ARCHIVES" ]; then
     while IFS= read -r old; do
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$old" 2>/dev/null || true
         mv "$old" "$HOME/.Trash/" 2>/dev/null || true
     done <<< "$OLD_ARCHIVES"
 fi

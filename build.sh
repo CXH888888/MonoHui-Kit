@@ -71,14 +71,20 @@ echo ""
 echo "📁 打包 .app..."
 # 本机删除保护会拒绝 rm -rf 整个 .app（一次删除上百个文件）。
 # 旧产物一律移入 Build/archive/ 归档，归档只保留最近 2 份，更早的移入废纸篓。
+# 归档名必须以 .app.archived 结尾：只要目录还叫 *.app，LaunchServices 就会把它
+# 当成一个可用的应用注册进「打开方式」菜单（同一个 bundle id 会有 N 份副本）。
 ARCHIVE_DIR="$BUILD_DIR/archive"
 mkdir -p "$ARCHIVE_DIR"
+LSREGISTER_ARCHIVE="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [ -d "$APP_BUNDLE" ]; then
-  ARCHIVED="$ARCHIVE_DIR/MonoHui-Kit-build-$(date +%Y%m%d-%H%M%S).app"
+  ARCHIVED="$ARCHIVE_DIR/MonoHui-Kit-build-$(date +%Y%m%d-%H%M%S).app.archived"
+  "$LSREGISTER_ARCHIVE" -u "$APP_BUNDLE" 2>/dev/null || true
   mv "$APP_BUNDLE" "$ARCHIVED" && touch "$ARCHIVED"
-  OLD_ARCHIVES="$(ls -1dt "$ARCHIVE_DIR"/*.app 2>/dev/null | tail -n +3 || true)"
+  "$LSREGISTER_ARCHIVE" -u "$ARCHIVED" 2>/dev/null || true
+  OLD_ARCHIVES="$(ls -1dt "$ARCHIVE_DIR"/*.app.archived 2>/dev/null | tail -n +3 || true)"
   if [ -n "$OLD_ARCHIVES" ]; then
     while IFS= read -r old; do
+      "$LSREGISTER_ARCHIVE" -u "$old" 2>/dev/null || true
       mv "$old" "$HOME/.Trash/" 2>/dev/null || true
     done <<< "$OLD_ARCHIVES"
   fi
@@ -151,6 +157,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <!-- 不要恢复上次退出时的窗口：系统恢复出来的窗口会和 WindowGroup 新建的重复，
+         重启后表现为两个一模一样的主窗口。 -->
+    <key>NSQuitAlwaysKeepsWindows</key>
+    <false/>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>NSAppleEventsUsageDescription</key>
