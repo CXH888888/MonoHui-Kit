@@ -2,6 +2,13 @@ import Foundation
 import Observation
 import SwiftUI
 
+/// 「打开某页面并带入文件」的一次性通道（圆环菜单等外部入口使用）。
+/// 目标页面消费后置空；与 preloadedURLs（弹窗/启动参数）分开，避免跨页面串台。
+struct PageInjection: Equatable {
+    let item: SidebarItem
+    let urls: [URL]
+}
+
 @Observable
 final class AppState {
     var preloadedURLs: [URL] = []
@@ -9,6 +16,8 @@ final class AppState {
     var moduleArgs: [String: String] = [:]
     /// 菜单栏功能项点击后记录目标页面，MainSplitView 挂载/刷新时消费
     var pendingSidebarItem: SidebarItem?
+    /// 圆环菜单打开页面时带入的访达选中文件，目标页面消费后置空
+    var pendingInjection: PageInjection?
     var selectedFormat: CompressionFormat = .jpeg {
         didSet { UserDefaults.standard.set(selectedFormat.rawValue, forKey: "format") }
     }
@@ -532,6 +541,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 打开主窗口并切到指定功能页（圆环菜单等外部入口使用）
     func openModule(_ item: SidebarItem, urls: [URL] = []) {
         appState.preloadedURLs = urls
+        // 页面已挂载时 onAppear 不会再触发，靠这个一次性通道把文件送进去
+        appState.pendingInjection = urls.isEmpty ? nil : PageInjection(item: item, urls: urls)
         appState.module = ""
         appState.moduleArgs = [:]
         appState.pendingSidebarItem = item

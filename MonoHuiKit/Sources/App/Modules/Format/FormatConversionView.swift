@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct FormatConversionView: View {
+    @Environment(AppState.self) private var state
     @State private var items: [FormatItem] = []
     @State private var isDropTargeted = false
     @State private var isConverting = false
@@ -45,6 +46,10 @@ struct FormatConversionView: View {
                let fmt = TargetFormat(rawValue: raw) {
                 targetFormat = fmt
             }
+            consumePendingInjection()
+        }
+        .onChange(of: state.pendingInjection) { _, _ in
+            consumePendingInjection()
         }
         .fileImporter(isPresented: $showFilePicker,
                       allowedContentTypes: [.image, .init(filenameExtension: "psd")!],
@@ -228,6 +233,11 @@ struct FormatConversionView: View {
                 title: "转换 \(items.count) 个文件",
                 isBusy: isConverting,
                 isEnabled: !items.isEmpty,
+                secondary: SecondaryAction(
+                    title: "转换并压缩",
+                    help: "先转换并裁剪，再按快速压缩设置压缩一档",
+                    action: convertAndCompress
+                ),
                 action: convert
             ) {
                 if let statusMessage {
@@ -269,6 +279,112 @@ struct FormatConversionView: View {
                 }
                 items = converted
                 isConverting = false
+            }
+        }
+    }
+
+    /// 转换 → 裁剪空白 → 快速压缩：先按当前设置转换，再对产物按「快速压缩」
+    /// 配置（与快速压缩、暂存箱共用同一组 UserDefaults）压一档。
+    /// 压缩成功时删除中间转换文件；压缩失败或跳过的保留转换产物，至少交出一个可用文件。
+    private func convertAndCompress() {
+        isConverting = true
+        statusMessage = nil
+        let currentItems = items
+        let target = targetFormat
+        let trim = trimEdges
+
+        Task {
+            let formatEngine = FormatConversionEngine()
+            var converted = await formatEngine.convert(items: currentItems, target: target, trimEdges: trim)
+
+            let defaults = UserDefaults.standard
+            let quality = QualityLevel(rawValue: defaults.string(forKey: "quickQuality") ?? "") ?? .high
+            let keepOriginal = defaults.object(forKey: "quickKeepOriginal") as? Bool ?? true
+            let quickFormat = CompressionFormat(rawValue: defaults.string(forKey: "quickFormat") ?? "") ?? .jpeg
+
+            let convertedIndices = converted.indices.filter { index in
+                if case .completed = converted[index].status { return true }
+                return false
+            }
+
+            var compressionFailureCount = 0
+            if !convertedIndices.isEmpty {
+                let inputs = convertedIndices.compactMap { index -> ImageItem? in
+                    guard case .completed(let outputURL) = converted[index].status else { return nil }
+                    return ImageItem(url: outputURL)
+                }
+                let outcome = await CompressionEngine().compress(
+                    items: inputs,
+                    format: quickFormat,
+                    quality: quality,
+                    keepOriginal: keepOriginal
+                )
+
+                for (offset, index) in convertedIndices.enumerated() {
+                    guard case .completed(let intermediateURL) = converted[index].status else { continue }
+                    switch outcome.items[offset].status {
+                    case .completed(let result):
+                        try? FileManager.default.removeItem(at: intermediateURL)
+                        converted[index].status = .completed(outputURL: result.outputURL)
+                    case .failed(let reason):
+                        compressionFailureCount += 1
+                        converted[index].status = .completed(outputURL: intermediateURL)
+                        AppLog.shared.log(
+                            "转换并压缩：压缩失败 \(intermediateURL.lastPathComponent) — \(reason)",
+                            category: "Format", level: .warn)
+                    default:
+                        converted[index].status = .completed(outputURL: intermediateURL)
+                    }
+                }
+            }
+
+            await MainActor.run {
+                let successCount = converted.filter {
+                    if case .completed = $0.status { return true }
+                    return false
+                }.count
+                let failedCount = converted.count - successCount
+                if failedCount > 0 {
+                    statusMessage = successCount > 0
+                        ? "转换并压缩完成：成功 \(successCount) · 失败 \(failedCount)"
+                        : "转换失败"
+                    statusHasFailure = true
+                } else if compressionFailureCount > 0 {
+                    statusMessage = "转换并压缩完成：\(successCount) 个已转换，\(compressionFailureCount) 个压缩失败"
+                    statusHasFailure = true
+                } else {
+                    statusMessage = "转换并压缩成功（\(successCount) 个文件）"
+                    statusHasFailure = false
+                }
+                items = converted
+                isConverting = false
+            }
+        }
+    }
+
+    /// 圆环菜单等入口「打开格式转化」时带入的访达选中文件。
+    /// 用一次性通道而不是 preloadedURLs：本页常驻不重建，onAppear 只会触发一次。
+    private func consumePendingInjection() {
+        guard let injection = state.pendingInjection, injection.item == .format else { return }
+        state.pendingInjection = nil
+        injectFiles(injection.urls.filter { ImageItem.isSupportedImage($0) })
+    }
+
+    /// 与拖入同一套规则：上批已转换完成视为开新批次（替换），否则追加并按路径去重。
+    private func injectFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let newItems = urls.map { FormatItem(url: $0) }
+        let hasCompleted = items.contains { item in
+            if case .completed = item.status { return true }
+            return false
+        }
+        if hasCompleted {
+            items = newItems
+            statusMessage = nil
+        } else {
+            let existing = Set(items.map { $0.url.path })
+            for item in newItems where !existing.contains(item.url.path) {
+                items.append(item)
             }
         }
     }

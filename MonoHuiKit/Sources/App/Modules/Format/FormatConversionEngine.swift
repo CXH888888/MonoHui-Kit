@@ -80,6 +80,9 @@ actor FormatConversionEngine {
             // 裁掉四周与边缘同色的空白区域（透明留白/纯色边框），让内容紧贴边界。
             if trimEdges { args += ["-trim", "+repage"] }
             if target == .jpeg { args += ["-quality", "90"] }
+            // PNG 为无损格式，deflate 级别只影响编码耗时与体积：默认级别在亿级像素图上
+            // 编码要 10s 以上，降到 4 档后编码时间约减半，体积仅增大 ~10%。
+            if target == .png { args += ["-define", "png:compression-level=4"] }
             args.append(outputURL.path)
             proc.arguments = args
         } else {

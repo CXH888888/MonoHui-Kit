@@ -67,12 +67,27 @@ struct ParamLabel: View {
 
 // MARK: - 操作行
 
-/// 左：状态/提示文字；右：取消 + 主按钮。
+/// 主按钮左侧的次要按钮（如格式转化页的「转换并压缩」）。
+/// 与主按钮同高，灰底胶囊，不抢主操作的视觉；启用状态跟随主按钮。
+struct SecondaryAction {
+    let title: String
+    let help: String?
+    let action: () -> Void
+
+    init(title: String, help: String? = nil, action: @escaping () -> Void) {
+        self.title = title
+        self.help = help
+        self.action = action
+    }
+}
+
+/// 左：状态/提示文字；右：取消 + 次要按钮 + 主按钮。
 /// 主按钮尺寸、颜色、转圈样式三页统一。
 struct PrimaryActionBar<Leading: View>: View {
     let title: String
     let isBusy: Bool
     let isEnabled: Bool
+    let secondary: SecondaryAction?
     let onCancel: (() -> Void)?
     let action: () -> Void
     let leading: Leading
@@ -80,12 +95,14 @@ struct PrimaryActionBar<Leading: View>: View {
     init(title: String,
          isBusy: Bool = false,
          isEnabled: Bool = true,
+         secondary: SecondaryAction? = nil,
          onCancel: (() -> Void)? = nil,
          action: @escaping () -> Void,
          @ViewBuilder leading: () -> Leading) {
         self.title = title
         self.isBusy = isBusy
         self.isEnabled = isEnabled
+        self.secondary = secondary
         self.onCancel = onCancel
         self.action = action
         self.leading = leading()
@@ -101,6 +118,24 @@ struct PrimaryActionBar<Leading: View>: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundStyle(Color.appleSoft)
+            }
+
+            if let secondary {
+                Button(action: secondary.action) {
+                    Text(secondary.title)
+                        .font(.system(size: 15, weight: .regular))
+                        .lineLimit(1)
+                        .foregroundStyle(Color.appleInk)
+                        .padding(.horizontal, 20)
+                        .frame(height: ParamLayout.actionHeight)
+                        .background(Color.appleSurface2)
+                        .clipShape(RoundedRectangle(cornerRadius: 980))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy || !isEnabled)
+                .opacity(isEnabled || isBusy ? 1 : 0.45)
+                .help(secondary.help ?? "")
             }
 
             Button(action: action) {
