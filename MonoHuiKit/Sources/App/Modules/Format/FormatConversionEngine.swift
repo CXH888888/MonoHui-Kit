@@ -47,35 +47,73 @@ private let sRGBProfilePath = "/System/Library/ColorSync/Profiles/sRGB Profile.i
 
 /// 用系统自带 sips 批量转换图像格式（含 PSD 渲染像素为平面图）。
 actor FormatConversionEngine {
+    /// 并发上限：和图片压缩一致，避免一次选中几十个大文件时瞬间拉起几十个 ImageMagick
+    static let maxConcurrent = 4
+
+    /// 本轮批次已占用的输出路径：并发转换时 a.png / a.jpg 同转 PNG 会在文件落盘前
+    /// 算出同一个输出路径，必须靠预留表避免互相覆盖
+    private var reservedOutputPaths: Set<String> = []
+
     func convert(items: [FormatItem], target: TargetFormat, trimEdges: Bool = false) async -> [FormatItem] {
+        guard !items.isEmpty else { return items }
+        reservedOutputPaths.removeAll()
+        // 定位 ImageMagick 与环境变量每批只做一次，不在每个文件上重复检查磁盘
+        let magick = locateMagick()
+        let magickEnv = magick.flatMap { magickEnvironment(for: $0) }
+
+        var results = items
         await withTaskGroup(of: (Int, FormatItem).self) { group in
-            for (index, item) in items.enumerated() {
+            var nextIndex = 0
+            let seed = min(Self.maxConcurrent, items.count)
+
+            for _ in 0..<seed {
+                let index = nextIndex
+                nextIndex += 1
+                let item = items[index]
                 group.addTask { [self] in
-                    let result = await self.convertSingle(item: item, target: target, trimEdges: trimEdges)
+                    let result = await convertSingle(
+                        item: item, target: target, trimEdges: trimEdges,
+                        magick: magick, magickEnv: magickEnv)
                     return (index, result)
                 }
             }
 
-            var results = items
             for await (index, updated) in group {
                 results[index] = updated
+                if nextIndex < items.count {
+                    let index = nextIndex
+                    nextIndex += 1
+                    let item = items[index]
+                    group.addTask { [self] in
+                        let result = await convertSingle(
+                            item: item, target: target, trimEdges: trimEdges,
+                            magick: magick, magickEnv: magickEnv)
+                        return (index, result)
+                    }
+                }
             }
-            return results
         }
+        return results
     }
 
-    private func convertSingle(item: FormatItem, target: TargetFormat, trimEdges: Bool) async -> FormatItem {
+    private func convertSingle(
+        item: FormatItem,
+        target: TargetFormat,
+        trimEdges: Bool,
+        magick: String?,
+        magickEnv: [String: String]?
+    ) async -> FormatItem {
         var updated = item
         updated.status = .converting
 
         let outputURL = uniqueOutputURL(for: item, target: target)
         let proc = Process()
 
-        if let magick = locateMagick() {
+        if let magick {
             // ImageMagick 渲染：色彩与 Photoshop 一致，且输出 straight alpha。
             // [0] 取合并后的合成帧。
             proc.executableURL = URL(fileURLWithPath: magick)
-            if let env = magickEnvironment(for: magick) { proc.environment = env }
+            if let magickEnv { proc.environment = magickEnv }
             var args = ["\(item.url.path)[0]", "-background", "none"]
             // 裁掉四周与边缘同色的空白区域（透明留白/纯色边框），让内容紧贴边界。
             if trimEdges { args += ["-trim", "+repage"] }
@@ -97,12 +135,12 @@ actor FormatConversionEngine {
         }
 
         do {
-            try proc.run()
-            proc.waitUntilExit()
-            if proc.terminationStatus == 0, FileManager.default.fileExists(atPath: outputURL.path) {
+            // 异步等待退出：waitUntilExit() 会阻塞 actor，让整批转换退化成串行
+            let result = try await ProcessRunner.run(proc)
+            if result.status == 0, FileManager.default.fileExists(atPath: outputURL.path) {
                 updated.status = .completed(outputURL: outputURL)
             } else {
-                updated.status = .failed("转换失败（错误码 \(proc.terminationStatus)）")
+                updated.status = .failed("转换失败（错误码 \(result.status)）")
             }
         } catch {
             updated.status = .failed(error.localizedDescription)
@@ -157,10 +195,11 @@ actor FormatConversionEngine {
 
         var candidate = dir.appendingPathComponent("\(base).\(ext)")
         var counter = 1
-        while FileManager.default.fileExists(atPath: candidate.path) {
+        while FileManager.default.fileExists(atPath: candidate.path) || reservedOutputPaths.contains(candidate.path) {
             candidate = dir.appendingPathComponent("\(base)-\(counter).\(ext)")
             counter += 1
         }
+        reservedOutputPaths.insert(candidate.path)
         return candidate
     }
 }

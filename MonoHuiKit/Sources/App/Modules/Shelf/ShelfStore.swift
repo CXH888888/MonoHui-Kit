@@ -83,28 +83,37 @@ final class ShelfStore {
     /// 添加文件项（支持批量）
     /// 本地文件（Finder 拖入）会移动到 cacheDir 真正暂存；应用拖入的数据已保存为临时文件
     /// 图片按应用规则自动转换格式（不缩放，保留原始尺寸）
-    /// - Returns: 新加入的文件项列表（item.url 已是 cacheDir 下的最终路径）
+    /// - Returns: 新加入的文件项列表（同卷文件 item.url 已是 cacheDir 下的最终路径；
+    ///   跨卷文件先保留原 URL，后台复制完成后异步更新为缓存路径）
     @MainActor
     @discardableResult
     func addItems(urls: [URL], sourceBundleId: String? = nil) -> [ShelfItem] {
         let rule = AppRules.shared.rule(for: sourceBundleId)
         // Finder 拖入的文件需要真正暂存（移动到 cacheDir）；应用拖入的保留原 URL
         let shouldRelocate = (sourceBundleId == "com.apple.finder" || sourceBundleId == nil)
+        let cacheDevice = Self.deviceID(of: cacheDir)
         var newItems: [ShelfItem] = []
 
         for url in urls {
             var item = ShelfItem(url: url, sourceBundleId: sourceBundleId)
+            var pendingCrossVolumeRelocate = false
 
             // 本地文件：移动到 cacheDir 真正暂存，记录 originalURL 以便放回原位
             if shouldRelocate {
-                let originalURL = url
-                if let cachedURL = relocateToCache(from: url) {
-                    item.url = cachedURL
-                    item.originalURL = originalURL
-                    AppLog.shared.log("文件已暂存到缓存目录：\(url.lastPathComponent) → \(cachedURL.path)", category: "Shelf")
+                if let cacheDevice, Self.deviceID(of: url) == cacheDevice {
+                    // 同卷：moveItem 只是一次 rename（毫秒级），同步完成，后续选中/压缩无需等待
+                    let originalURL = url
+                    if let cachedURL = relocateToCache(from: url) {
+                        item.url = cachedURL
+                        item.originalURL = originalURL
+                        AppLog.shared.log("文件已暂存到缓存目录：\(url.lastPathComponent) → \(cachedURL.path)", category: "Shelf")
+                    } else {
+                        // 移动失败（权限问题等），保留原 URL
+                        AppLog.shared.log("文件移动到缓存失败，保留原 URL：\(url.lastPathComponent)", category: "Shelf", level: .warn)
+                    }
                 } else {
-                    // 移动失败（可能是跨卷或权限问题），保留原 URL
-                    AppLog.shared.log("文件移动到缓存失败，保留原 URL：\(url.lastPathComponent)", category: "Shelf", level: .warn)
+                    // 跨卷：copy 可能持续数秒到数分钟，绝不能放主线程
+                    pendingCrossVolumeRelocate = true
                 }
             }
 
@@ -113,40 +122,10 @@ final class ShelfStore {
             AppLog.shared.log("中转站添加：\(item.fileName)（源：\(sourceBundleId ?? "nil")，暂存：\(shouldRelocate)）", category: "Shelf")
 
             // 有规则且需要转换：按规则转换格式（不缩放，保留原始尺寸）
-            if let rule = rule, rule.outputFormat.lowercased() != "original" {
-                item.transformStatus = .converting
-                updateItem(item)
-
-                Task { @MainActor in
-                    let transformed = await Task.detached(priority: .userInitiated) {
-                        TransformEngine.transform(url: item.url, rule: rule)
-                    }.value
-                    if let transformed = transformed {
-                        var updated = item
-                        // 只有真正转换了（url 变化）才更新 url 和 transformFormat
-                        // 避免矢量格式（PDF/SVG）原样返回时被错误标记为已转换
-                        if transformed != item.url {
-                            updated.url = transformed
-                            updated.transformStatus = .completed
-                            updated.transformFormat = rule.formatDisplayName
-                        } else {
-                            // 原样保留（如 PDF/SVG 不转换），清除 converting 状态
-                            updated.transformStatus = .none
-                            updated.transformFormat = nil
-                        }
-                        updateItem(updated)
-                        if transformed != item.url {
-                            AppNotification.send(
-                                title: "转换完成",
-                                body: "\(item.fileName) → \(rule.formatDisplayName)"
-                            )
-                        }
-                    } else {
-                        var updated = item
-                        updated.transformStatus = .failed("转换失败")
-                        updateItem(updated)
-                    }
-                }
+            if pendingCrossVolumeRelocate {
+                scheduleCrossVolumeRelocation(item: item, originalURL: url, rule: rule)
+            } else {
+                startRuleTransformIfNeeded(item: item, rule: rule)
             }
         }
 
@@ -163,40 +142,145 @@ final class ShelfStore {
         return newItems
     }
 
+    /// 本轮跨卷暂存已预定的缓存槽位：文件还没落盘前先占住，避免并发任务算出同一个目标路径
+    @ObservationIgnored private var reservedCachePaths: Set<String> = []
+
+    /// 文件所在卷的设备号（st_dev）
+    private static func deviceID(of url: URL) -> dev_t? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return st.st_dev
+    }
+
+    /// 跨卷暂存：主线程先占好缓存槽位，复制/移动在后台完成，完成后回主线程更新 item.url。
+    /// 复制期间 item 保留原 URL（缩略图、拖出都能正常工作）。
+    @MainActor
+    private func scheduleCrossVolumeRelocation(item: ShelfItem, originalURL: URL, rule: AppRule?) {
+        let itemID = item.id
+        let fileName = originalURL.lastPathComponent
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let target = self.ensureCacheSlot(for: fileName)
+            self.reservedCachePaths.insert(target.path)
+            let moved = await Task.detached(priority: .utility) {
+                ShelfStore.moveOrCopy(from: originalURL, to: target)
+            }.value
+            self.reservedCachePaths.remove(target.path)
+
+            guard moved else {
+                AppLog.shared.log("跨卷文件暂存失败，保留原 URL：\(fileName)", category: "Shelf", level: .warn)
+                return
+            }
+            guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else {
+                // 复制期间用户已把这项移出暂存箱：缓存副本归档到历史，不留在 cacheDir 当孤儿
+                self.moveToHistory(target)
+                return
+            }
+            self.items[idx].url = target
+            self.items[idx].originalURL = originalURL
+            AppLog.shared.log("跨卷文件已暂存到缓存目录：\(fileName) → \(target.path)", category: "Shelf")
+            self.startRuleTransformIfNeeded(item: self.items[idx], rule: rule)
+        }
+    }
+
+    /// 后台线程执行：先试 rename（同卷），失败则 copy 后删除源文件（跨卷）
+    private nonisolated static func moveOrCopy(from url: URL, to target: URL) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.moveItem(at: url, to: target)
+            return true
+        } catch {
+            do {
+                try fm.copyItem(at: url, to: target)
+                try? fm.removeItem(at: url)
+                return true
+            } catch {
+                AppLog.shared.log("跨卷暂存失败：\(error.localizedDescription)", category: "Shelf", level: .warn)
+                return false
+            }
+        }
+    }
+
+    /// 有规则且需要转换时，按规则转换格式（不缩放，保留原始尺寸）
+    @MainActor
+    private func startRuleTransformIfNeeded(item: ShelfItem, rule: AppRule?) {
+        guard let rule, rule.outputFormat.lowercased() != "original" else { return }
+        let itemID = item.id
+        var converting = item
+        converting.transformStatus = .converting
+        updateItem(converting)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let transformed = await Task.detached(priority: .userInitiated) {
+                TransformEngine.transform(url: converting.url, rule: rule)
+            }.value
+            guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+            if let transformed {
+                var updated = self.items[idx]
+                // 只有真正转换了（url 变化）才更新 url 与状态
+                // 避免矢量格式（PDF/SVG）原样返回时被错误标记为已转换
+                if transformed != updated.url {
+                    updated.url = transformed
+                    updated.transformStatus = .completed
+                    updated.transformFormat = rule.formatDisplayName
+                } else {
+                    // 原样保留（如 PDF/SVG 不转换），清除 converting 状态
+                    updated.transformStatus = .none
+                    updated.transformFormat = nil
+                }
+                self.items[idx] = updated
+                if transformed != converting.url {
+                    AppNotification.send(
+                        title: "转换完成",
+                        body: "\(converting.fileName) → \(rule.formatDisplayName)"
+                    )
+                }
+            } else {
+                self.items[idx].transformStatus = .failed("转换失败")
+            }
+        }
+    }
+
     /// 确保 cacheDir/ 中该文件名可用（同名孤儿先移到 .history/，同名非孤儿加序号）
     /// 解决"重复拖入同名文件 → (1)(2) 累积"问题：
     /// cacheDir/ 中的同名文件一定是拖出后留下的孤儿（不在 items 中），直接移到 .history/ 腾位置
     private func ensureCacheSlot(for fileName: String) -> URL {
         let baseTarget = cacheDir.appendingPathComponent(fileName)
 
-        // 1. 目标位置不存在，直接用
-        guard FileManager.default.fileExists(atPath: baseTarget.path) else {
+        // 1. 目标位置不存在且未被跨卷任务预定，直接用
+        if !FileManager.default.fileExists(atPath: baseTarget.path),
+           !reservedCachePaths.contains(baseTarget.path) {
             return baseTarget
         }
 
         // 2. 同名文件存在，判断是否是孤儿（不在当前 items 中）
         let isInItems = items.contains { $0.url.path == baseTarget.path }
-        if !isInItems {
+        if !isInItems && !reservedCachePaths.contains(baseTarget.path) {
             // 孤儿（上次拖出后留下的），移到 .history/，腾出原位置给新文件
             moveToHistory(baseTarget)
             return baseTarget
         }
 
-        // 3. 同名文件在 items 中（罕见，用户暂存了同名文件），给新文件加序号
+        // 3. 同名文件在 items 中（罕见，用户暂存了同名文件），或槽位已被预定：给新文件加序号
         var counter = 1
         let nameWithoutExt = (fileName as NSString).deletingPathExtension
         let ext = (fileName as NSString).pathExtension
         while true {
             let newName = ext.isEmpty ? "\(nameWithoutExt) (\(counter))" : "\(nameWithoutExt) (\(counter)).\(ext)"
             let candidate = cacheDir.appendingPathComponent(newName)
-            if !FileManager.default.fileExists(atPath: candidate.path) {
+            let exists = FileManager.default.fileExists(atPath: candidate.path)
+            let reserved = reservedCachePaths.contains(candidate.path)
+            if !exists && !reserved {
                 return candidate
             }
             // candidate 也存在，若也是孤儿则移走
-            let candidateInItems = items.contains { $0.url.path == candidate.path }
-            if !candidateInItems {
-                moveToHistory(candidate)
-                return candidate
+            if exists && !reserved {
+                let candidateInItems = items.contains { $0.url.path == candidate.path }
+                if !candidateInItems {
+                    moveToHistory(candidate)
+                    return candidate
+                }
             }
             counter += 1
         }

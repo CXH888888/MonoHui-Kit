@@ -5,11 +5,27 @@ import ApplicationServices
 /// 读取 Finder 当前选中项。两种方式并存，AppleScript 主、Accessibility 备。
 enum FinderSelection {
 
-    /// 统一入口：先试 AppleScript，失败或为空再试 Accessibility
+    /// 统一入口：有辅助功能权限时先走 Accessibility（毫秒级），
+    /// 读不到再用 AppleScript 兜底（跨窗口选区更全，但一次往返 50~200ms）。
     static func currentSelection() -> [URL] {
+        let axTrusted = AXIsProcessTrusted()
+        if axTrusted {
+            let urls = selectedURLsAccessibility()
+            if !urls.isEmpty { return urls }
+        }
         let urls = selectedURLsAppleScript()
         if !urls.isEmpty { return urls }
-        return selectedURLsAccessibility()
+        return axTrusted ? [] : selectedURLsAccessibility()
+    }
+
+    /// 异步读取选中项。
+    ///
+    /// AppleScript / Accessibility 都是同步 IPC（几十到几百毫秒），
+    /// 在主线程序调会卡住热键响应、圆环淡入与弹窗出现，必须丢到后台线程。
+    static func currentSelectionAsync() async -> [URL] {
+        await Task.detached(priority: .userInitiated) {
+            currentSelection()
+        }.value
     }
 
     /// 获取 Finder 当前窗口的目录（用于空白处新建文件夹）
@@ -33,8 +49,56 @@ enum FinderSelection {
         return URL(fileURLWithPath: path)
     }
 
+    /// 异步获取 Finder 当前窗口目录（AppleScript 往返不阻塞主线程）
+    static func currentFinderDirectoryAsync() async -> URL? {
+        await Task.detached(priority: .userInitiated) {
+            currentFinderDirectory()
+        }.value
+    }
+
     /// 获取 Finder 当前窗口的 frame（NSWindow 坐标系，左下角原点）
+    ///
+    /// 有辅助功能权限时优先读 AX（毫秒级）；否则走 AppleScript。
     static func currentFinderWindowFrame() -> NSRect? {
+        if AXIsProcessTrusted(), let frame = finderWindowFrameAccessibility() {
+            return frame
+        }
+        return finderWindowFrameAppleScript()
+    }
+
+    /// AX 读取 Finder 前台窗口 frame：AX 坐标原点在左上角，转成 AppKit（主屏高度 - bottom）
+    private static func finderWindowFrameAccessibility() -> NSRect? {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder") {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var windowRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
+                  let windowRef,
+                  CFGetTypeID(windowRef) == AXUIElementGetTypeID() else { continue }
+            let window = windowRef as! AXUIElement
+
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
+                  AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                  let posRef, let sizeRef,
+                  CFGetTypeID(posRef) == AXValueGetTypeID(),
+                  CFGetTypeID(sizeRef) == AXValueGetTypeID() else { continue }
+
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(posRef as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(sizeRef as! AXValue, .cgSize, &size),
+                  size.width > 0, size.height > 0 else { continue }
+
+            return NSRect(x: origin.x,
+                          y: primaryScreenHeight - origin.y - size.height,
+                          width: size.width,
+                          height: size.height)
+        }
+        return nil
+    }
+
+    private static func finderWindowFrameAppleScript() -> NSRect? {
         let script = """
         tell application "Finder"
             try

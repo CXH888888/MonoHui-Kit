@@ -12,6 +12,10 @@ struct MainWindow: View {
     @State private var showFilePicker = false
     @State private var hoveredItemID: UUID?
     @State private var workTask: Task<Void, Never>?
+    /// 调色板变色弹窗里勾了「记住这次的选择」时写入；空串 = 每次询问
+    @AppStorage("paletteRiskChoice") private var paletteRiskChoice = ""
+    /// 与 paletteRiskChoice 配套记住的质量档位；空串 = 沿用快速压缩设置
+    @AppStorage("paletteRiskQuality") private var paletteRiskQuality = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -104,6 +108,24 @@ struct MainWindow: View {
                             )
                         }
                     }
+                }
+            }
+
+            if let saved = PaletteRiskChoice(rawValue: paletteRiskChoice) {
+                let savedQuality = QualityLevel(rawValue: paletteRiskQuality) ?? state.quickQuality
+                let savedLabel = saved == .keep ? saved.title : "\(saved.title) · \(savedQuality.displayName)"
+                HStack(spacing: 8) {
+                    Text("PNG 有损变色提示：已记住按「\(savedLabel)」处理")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(Color.appleSoft)
+                    Spacer(minLength: 8)
+                    Button("恢复每次询问") {
+                        paletteRiskChoice = ""
+                        paletteRiskQuality = ""
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(Color.appleBlue)
                 }
             }
 

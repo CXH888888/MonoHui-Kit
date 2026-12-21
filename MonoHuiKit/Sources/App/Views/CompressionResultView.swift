@@ -265,8 +265,13 @@ final class CompressionResultWindowController {
     }
 
     func close() {
-        window?.orderOut(nil)
-        window?.close()
+        guard let window else {
+            teardown()
+            return
+        }
+        // PopupWindow 会播放退场动画（淡出 + 下滑），动画结束后才真正关闭；
+        // 这里立刻清理监听与引用，避免期间再触发其他逻辑
+        window.close()
         teardown()
     }
 

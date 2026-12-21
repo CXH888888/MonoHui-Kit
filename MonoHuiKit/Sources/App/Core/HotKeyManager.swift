@@ -82,12 +82,16 @@ final class HotKeyManager {
     static let shared = HotKeyManager()
 
     private var registered: [String: (hotKeyRef: EventHotKeyRef, handler: () -> Void)] = [:]
+    /// 已注册的组合：组合没变时跳过 unregister + register（每次都是 WindowServer 同步 IPC）
+    private var registeredCombos: [String: KeyCombination] = [:]
     private var hotKeyIdToActionId: [UInt32: String] = [:]  // carbonId -> actionId 反查
     private var eventHandler: EventHandlerRef?
     /// 是否已通过 NSWorkspace 通知监听 Finder 激活/失活，用于动态注册/注销热键
     private var finderWatcherInstalled = false
     /// 上一次激活时 Finder 是否在前台。只在「Finder ↔ 非 Finder」切换时才动热键
     private var lastFinderActive: Bool?
+    /// 分批注册的世代号：切走 / 手动重注册 / 注销时递增，未执行的分批任务随之作废
+    private var registrationGeneration = 0
 
     private init() {
         installEventHandler()
@@ -130,10 +134,11 @@ final class HotKeyManager {
         // （实测每个 ~8ms，4 个就是 30ms+），而绝大多数激活并不改变状态。
         guard lastFinderActive != finderActive else { return }
         lastFinderActive = finderActive
+        registrationGeneration &+= 1
 
         if finderActive {
-            AppLog.shared.log("Finder 激活，注册热键", category: "HotKey", level: .success)
-            registerAllFromSettings()
+            AppLog.shared.log("Finder 激活，分批注册热键", category: "HotKey", level: .success)
+            registerAllFromSettingsStaggered(generation: registrationGeneration)
         } else {
             // 其他 App 激活：只注销依赖 Finder 选中项的热键，全局热键（圆环）保留
             if !registered.isEmpty {
@@ -143,9 +148,31 @@ final class HotKeyManager {
         }
     }
 
+    /// Finder 激活时把热键拆到多个 runloop 周期注册。
+    ///
+    /// `RegisterEventHotKey` 是 WindowServer 同步 IPC（每个约 15~20ms），
+    /// 一口气注册 5 个会占住主线程约 100ms（日志里的 [Perf] 138ms 就是这里）。
+    /// 每个周期只注册一个，单次占用降到 20ms 以内；全部就绪仍在一帧多的总时长内。
+    private func registerAllFromSettingsStaggered(generation: Int) {
+        let actions = HotKeyActionId.allCases
+        for (index, actionId) in actions.enumerated() {
+            if index == 0 {
+                registerFromSettings(actionId)
+                continue
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.016) { [weak self] in
+                guard let self, self.registrationGeneration == generation else { return }
+                self.registerFromSettings(actionId)
+            }
+        }
+        AppLog.shared.log("热键分批注册已排程（\(actions.count) 个）", category: "HotKey")
+    }
+
     // MARK: - 注册/注销
 
     func register(_ combination: KeyCombination, id: String, handler: @escaping () -> Void) throws {
+        // 组合与当前已注册的一致：什么都不用做（省掉一次注销 + 一次注册的同步 IPC）
+        if registered[id] != nil, registeredCombos[id] == combination { return }
         unregister(id: id)
         guard combination.modifiers != 0 else {
             throw NSError(domain: "HotKeyManager", code: 2,
@@ -175,6 +202,7 @@ final class HotKeyManager {
                           userInfo: [NSLocalizedDescriptionKey: "注册失败（可能与其他应用冲突）"])
         }
         registered[id] = (ref, handler)
+        registeredCombos[id] = combination
         hotKeyIdToActionId[carbonId] = id
         AppLog.shared.log("已注册 id=\(id) combo=\(combination.displayName) carbonId=\(carbonId) keyCode=\(combination.keyCode) mods=0x\(String(combination.modifiers, radix: 16))", category: "HotKey", level: .success)
     }
@@ -186,14 +214,17 @@ final class HotKeyManager {
             }
             UnregisterEventHotKey(entry.hotKeyRef)
             registered.removeValue(forKey: id)
+            registeredCombos.removeValue(forKey: id)
         }
     }
 
     func unregisterAll() {
+        registrationGeneration &+= 1
         for (_, entry) in registered {
             UnregisterEventHotKey(entry.hotKeyRef)
         }
         registered.removeAll()
+        registeredCombos.removeAll()
         hotKeyIdToActionId.removeAll()
     }
 
@@ -220,7 +251,10 @@ final class HotKeyManager {
 
     /// 注册全部热键（Finder 在前台时使用）
     func registerAllFromSettings() {
-        unregisterAll()
+        registrationGeneration &+= 1
+        // 不再先 unregisterAll()：全局热键（圆环）本来就在注册状态，
+        // 全量注销再重注册会白付两次 WindowServer 同步 IPC；每个 action 的
+        // register/unregister 会按需处理自己的旧绑定。
         AppLog.shared.log("开始批量注册热键", category: "HotKey")
         for actionId in HotKeyActionId.allCases {
             registerFromSettings(actionId)
@@ -230,6 +264,7 @@ final class HotKeyManager {
 
     /// 只注册全局热键（其他 App 在前台时使用）
     func registerGlobalOnly() {
+        registrationGeneration &+= 1
         for actionId in HotKeyActionId.allCases where actionId.isGlobal {
             registerFromSettings(actionId)
         }
@@ -238,6 +273,7 @@ final class HotKeyManager {
 
     /// 注销非全局热键（切到其他 App 时使用）
     func unregisterNonGlobal() {
+        registrationGeneration &+= 1
         for actionId in HotKeyActionId.allCases where !actionId.isGlobal {
             unregister(id: actionId.rawValue)
         }

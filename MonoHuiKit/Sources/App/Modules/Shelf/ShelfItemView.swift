@@ -329,41 +329,33 @@ struct ShelfItemView: View {
     private func loadThumbnail() {
         // 支持图片和 PDF 预览
         guard item.isImage || item.fileExtension == "pdf" else { return }
-        guard FileManager.default.fileExists(atPath: item.url.path) else {
+        let url = item.url
+        guard FileManager.default.fileExists(atPath: url.path) else {
             AppLog.shared.log("缩略图加载失败：文件不存在 - \(item.fileName)", category: "Shelf", level: .warn)
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let img: NSImage?
-            if item.fileExtension == "pdf" {
-                // PDF：用 CGImage 取第一页作为缩略图
-                img = Self.loadPDFFirstPage(url: item.url)
+
+        if item.fileExtension == "pdf" {
+            // PDF：用 PDFKit 取第一页（已按 600px 渲染）
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let img = Self.loadPDFFirstPage(url: url) else {
+                    AppLog.shared.log("缩略图加载失败：无法解析文件 - \(self.item.fileName)", category: "Shelf", level: .warn)
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.thumbnail = img
+                }
+            }
+            return
+        }
+
+        // 图片：走 ThumbnailCache（ImageIO 降采样 + 缓存）。
+        // 原先 NSImage(contentsOf:) 把整张大图读进内存再 lockFocus 缩放，大图慢且占内存。
+        Task {
+            if let img = await ThumbnailCache.shared.thumbnail(for: url, maxPixel: 400) {
+                self.thumbnail = img
             } else {
-                img = NSImage(contentsOf: item.url)
-            }
-
-            guard let img = img else {
-                AppLog.shared.log("缩略图加载失败：无法解析文件 - \(item.fileName)", category: "Shelf", level: .warn)
-                return
-            }
-
-            let maxSize: CGFloat = 400
-            let scale = min(maxSize / img.size.width, maxSize / img.size.height, 1)
-            let target = NSSize(
-                width: img.size.width * scale,
-                height: img.size.height * scale
-            )
-            let resized = NSImage(size: target)
-            resized.lockFocus()
-            img.draw(
-                in: NSRect(origin: .zero, size: target),
-                from: .zero,
-                operation: .copy,
-                fraction: 1
-            )
-            resized.unlockFocus()
-            DispatchQueue.main.async {
-                self.thumbnail = resized
+                AppLog.shared.log("缩略图加载失败：无法解析文件 - \(self.item.fileName)", category: "Shelf", level: .warn)
             }
         }
     }

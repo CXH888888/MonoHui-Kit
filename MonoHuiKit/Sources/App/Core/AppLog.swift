@@ -57,26 +57,52 @@ final class AppLog {
         self.logFileURL = logDir.appendingPathComponent("app.log")
 
         loadHistoryFromFile()
+
+        // 历史日志可能因为旧版本的坏字节一直没轮转（实测 9MB+）。启动时在后台收一次，
+        // 不占主线程；之后写入路径仍按每 200 条检查一次大小。
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: self.logFileURL.path),
+               let size = (attrs[.size] as? NSNumber)?.intValue,
+               size > self.maxFileSize {
+                self.rotateLogFile()
+            }
+        }
     }
 
-    /// 启动时读取历史日志到内存（倒序显示）
+    /// 启动时只读日志尾部（最近 256KB）加载最近 100 条。
+    ///
+    /// 之前把整个文件读进来逐行解析（9MB / 9 万行，每行 DateFormatter + UUID），
+    /// 且遇到历史遗留的坏字节 `String(data:encoding:.utf8)` 直接返回 nil——历史永远加载不出来。
     private func loadHistoryFromFile() {
-        guard let data = try? Data(contentsOf: logFileURL),
-              let text = String(data: data, encoding: .utf8) else { return }
+        guard let handle = try? FileHandle(forReadingFrom: logFileURL) else { return }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        guard size > 0 else { return }
+
+        let maxBytes: UInt64 = 256 * 1024
+        let start = size > maxBytes ? size - maxBytes : 0
+        try? handle.seek(toOffset: start)
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return }
+
+        var text = String(decoding: data, as: UTF8.self)
+        if start > 0, let nl = text.firstIndex(of: "\n") {
+            // 从中间截断时首行大概率是残行，丢掉
+            text = String(text[text.index(after: nl)...])
+        }
+
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         var loaded: [Entry] = []
-        loaded.reserveCapacity(lines.count)
-        for line in lines {
+        loaded.reserveCapacity(maxEntries)
+        for line in lines.reversed() {
             if let entry = parseLine(String(line), formatter: formatter) {
                 loaded.append(entry)
+                if loaded.count >= maxEntries { break }
             }
         }
-        // 只保留最近 maxEntries 条
-        if loaded.count > maxEntries {
-            loaded.removeFirst(loaded.count - maxEntries)
-        }
+        loaded.reverse()
         self.storage = loaded
         self.entries = loaded
     }
@@ -158,11 +184,14 @@ final class AppLog {
         guard let data = line.data(using: .utf8) else { return }
 
         if fileHandle == nil {
-            if !FileManager.default.fileExists(atPath: logFileURL.path) {
-                FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+            // 必须用 O_APPEND 打开：服务菜单子进程和主进程会同时写同一个日志文件，
+            // 各自 seekToEnd 记下的偏移在对方写入后就过期了，继续按旧偏移写会覆盖别人的日志行，
+            // 甚至把多字节字符拦腰截断（历史日志里的坏字节就是这么来的）。
+            // O_APPEND 由内核保证每次 write 都追加到当前文件末尾。
+            let fd = open(logFileURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+            if fd >= 0 {
+                fileHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             }
-            fileHandle = try? FileHandle(forWritingTo: logFileURL)
-            _ = try? fileHandle?.seekToEnd()
         }
         try? fileHandle?.write(contentsOf: data)
 
@@ -177,16 +206,25 @@ final class AppLog {
         }
     }
 
-    /// 滚动日志：保留后半部分，前半部分丢弃
+    /// 滚动日志：保留后半部分，前半部分丢弃。
+    ///
+    /// 按字节切分、不做严格 UTF-8 解码：日志里一旦出现坏字节（历史版本写入中断会留下），
+    /// `String(data:encoding:.utf8)` 会返回 nil，导致轮转永远失败、文件无限增长。
     private func rotateLogFile() {
         try? fileHandle?.close()
         fileHandle = nil
-        guard let data = try? Data(contentsOf: logFileURL),
-              let text = String(data: data, encoding: .utf8) else { return }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-        let keepCount = lines.count / 2
-        let kept = lines.suffix(keepCount).joined(separator: "\n") + "\n"
-        try? kept.data(using: .utf8)?.write(to: logFileURL)
+        guard let data = try? Data(contentsOf: logFileURL), data.count > maxFileSize / 2 else { return }
+        let half = data.count / 2
+        let tail = data[half...]
+        // 从后半段的第一个换行之后开始保留，避免留下半行
+        let kept: Data
+        if let nl = tail.firstIndex(of: 0x0A) {
+            kept = Data(tail[tail.index(after: nl)...])
+        } else {
+            kept = Data(tail)
+        }
+        try? kept.write(to: logFileURL)
+        writesSinceSizeCheck = 0
     }
 
     func clear() {
@@ -194,7 +232,14 @@ final class AppLog {
         storage = []
         lock.unlock()
         entries = []
-        try? Data().write(to: logFileURL)
+        // 文件操作必须回到 fileQueue：否则会与正在进行的写入抢同一个文件 / FileHandle 偏移
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            try? self.fileHandle?.close()
+            self.fileHandle = nil
+            self.writesSinceSizeCheck = 0
+            try? Data().write(to: self.logFileURL)
+        }
     }
 
     func exportText() -> String {

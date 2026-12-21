@@ -6,6 +6,14 @@ struct CompressionOutcome {
     let report: CompressionReport
 }
 
+/// 单个文件的压缩参数覆盖。
+/// 快速压缩的调色板变色预检命中后，用户选了更合适的格式，只对受影响文件生效；
+/// 其余文件仍按 App 设置（format / quality / keepOriginal）压缩。
+struct CompressionOverride: Sendable {
+    let format: CompressionFormat
+    let quality: QualityLevel
+}
+
 actor CompressionEngine {
     let toolResolver: ToolResolver
 
@@ -51,12 +59,14 @@ actor CompressionEngine {
     /// 批量压缩。带并发上限、逐文件进度回调与失败汇总。
     /// - Parameters:
     ///   - keepOriginal: true 时按每个文件自身格式压缩，不做格式转换
+    ///   - overrides: 按条目 id 覆盖压缩参数（如调色板变色后改选 JPEG），未命中的条目走上面的默认参数
     ///   - onProgress: 每完成一个文件回调一次（可能在任意线程）
     func compress(
         items: [ImageItem],
         format: CompressionFormat,
         quality: QualityLevel,
         keepOriginal: Bool,
+        overrides: [UUID: CompressionOverride] = [:],
         onProgress: (@Sendable (CompressionProgress) -> Void)? = nil
     ) async -> CompressionOutcome {
         let startedAt = Date()
@@ -75,10 +85,12 @@ actor CompressionEngine {
             for _ in 0..<seed {
                 let index = nextIndex
                 let item = items[index]
+                let override = overrides[item.id]
                 nextIndex += 1
                 group.addTask { [self] in
                     let result = await compressSingle(
-                        item: item, format: format, quality: quality, keepOriginal: keepOriginal)
+                        item: item, format: format, quality: quality,
+                        keepOriginal: keepOriginal, override: override)
                     return (index, result)
                 }
             }
@@ -100,10 +112,12 @@ actor CompressionEngine {
                 if nextIndex < total {
                     let index = nextIndex
                     let item = items[index]
+                    let override = overrides[item.id]
                     nextIndex += 1
                     group.addTask { [self] in
                         let result = await compressSingle(
-                            item: item, format: format, quality: quality, keepOriginal: keepOriginal)
+                            item: item, format: format, quality: quality,
+                            keepOriginal: keepOriginal, override: override)
                         return (index, result)
                     }
                 }
@@ -156,11 +170,13 @@ actor CompressionEngine {
     }
 
     /// 单文件压缩（快速压缩逐条调用时也可用）
+    /// - Parameter override: 覆盖默认的格式 / 质量 / 保持原格式（调色板变色后改选格式时使用）
     func compressSingle(
         item: ImageItem,
         format: CompressionFormat,
         quality: QualityLevel,
-        keepOriginal: Bool = false
+        keepOriginal: Bool = false,
+        override: CompressionOverride? = nil
     ) async -> ImageItem {
         var updated = item
         updated.status = .compressing
@@ -189,19 +205,21 @@ actor CompressionEngine {
             return updated
         }
 
-        // 2) 解析实际目标：保持原格式时按文件自身格式走
+        // 2) 解析实际目标：保持原格式时按文件自身格式走；有覆盖参数时按覆盖参数走（不再保持原格式）
         let sourceFormat = item.estimatedFormat
         let ext = item.fileExtension
+        let effectiveQuality = override?.quality ?? quality
+        let effectiveKeepOriginal = override == nil && keepOriginal
 
-        if keepOriginal, sourceFormat == nil {
+        if effectiveKeepOriginal, sourceFormat == nil {
             if InputNormalizer.canReencodeWithSips(extension: ext) {
-                return await reencodeWithSips(item: item, quality: quality, updated: updated)
+                return await reencodeWithSips(item: item, quality: effectiveQuality, updated: updated)
             }
             updated.status = .skipped("保持原格式暂不支持 .\(ext)，请改为指定输出格式")
             return updated
         }
 
-        let target = keepOriginal ? (sourceFormat ?? format) : format
+        let target = override?.format ?? (keepOriginal ? (sourceFormat ?? format) : format)
 
         if target == .svg, ext != "svg" {
             updated.status = .failed("SVG 只能由 SVG 源文件生成，请换一个输出格式")
@@ -212,38 +230,38 @@ actor CompressionEngine {
         defer { prepared?.cleanup() }
 
         do {
-            prepared = try InputNormalizer.prepare(url: item.url, target: target)
+            prepared = try await InputNormalizer.prepare(url: item.url, target: target)
             guard let prepared else {
                 updated.status = .failed("无法准备输入文件")
                 return updated
             }
 
-            let outputURL = try determineOutputURL(for: item, format: target, quality: quality)
+            let outputURL = try determineOutputURL(for: item, format: target, quality: effectiveQuality)
             let inputPath = prepared.url.path
             let outputPath = outputURL.path
 
             let proc = try toolResolver.buildProcess(
                 format: target,
-                quality: quality,
+                quality: effectiveQuality,
                 input: inputPath,
                 output: outputPath
             )
 
-            var outputData: Data
+            var outputSize: UInt64
             do {
-                outputData = try await run(proc, outputURL: outputURL)
+                outputSize = try await run(proc, outputURL: outputURL)
             } catch CompressionEngine.CompressionError.skipped
-                where target == .png && quality != .lossless {
+                where target == .png && effectiveQuality != .lossless {
                 // pngquant 退出码 99 = 该图即使 256 色也达不到质量下限。
                 // 先放宽质量区间重试；仍被跳过则退回 oxipng 无损重编码，保证必有产物。
                 let retryProc = toolResolver.buildPNGRetryProcess(
                     input: inputPath, output: outputPath)
                 do {
-                    outputData = try await run(retryProc, outputURL: outputURL)
+                    outputSize = try await run(retryProc, outputURL: outputURL)
                 } catch CompressionEngine.CompressionError.skipped {
                     let fallbackProc = toolResolver.buildLosslessProcess(
                         input: inputPath, output: outputPath)
-                    outputData = try await run(fallbackProc, outputURL: outputURL)
+                    outputSize = try await run(fallbackProc, outputURL: outputURL)
                 }
             }
 
@@ -251,20 +269,24 @@ actor CompressionEngine {
             // 编码后把源 profile 写回输出，避免 Adobe RGB / Display P3 等
             // 源文件被查看器按 sRGB 解释而整体偏色。
             // jpegtran 无损档用 -copy all 保留全部 marker，无需回写。
-            if target == .jpeg, quality != .lossless,
+            if target == .jpeg, effectiveQuality != .lossless,
                let profile = ColorProfileKit.profile(of: item.url) {
                 ColorProfileKit.embedProfile(profile, intoJPEGAt: outputURL)
-                outputData = (try? Data(contentsOf: outputURL)) ?? outputData
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path),
+                   let size = (attrs[.size] as? NSNumber)?.uint64Value {
+                    outputSize = size
+                }
             }
 
             updated.status = .completed(CompressionResult(
                 inputSize: item.fileSize,
-                outputSize: UInt64(outputData.count),
+                outputSize: outputSize,
                 outputURL: outputURL
             ))
 
             // 保持原格式＝纯压缩诉求：产物反而更大时删掉，不留下更占空间的文件
-            if keepOriginal, updated.isLargerThanSource {
+            // （覆盖参数是用户明确改选的格式，不适用「体积未减小就删掉」）
+            if effectiveKeepOriginal, updated.isLargerThanSource {
                 try? FileManager.default.removeItem(at: outputURL)
                 updated.status = .skipped("压缩后体积未减小（源文件已足够紧凑）")
             }
@@ -280,7 +302,7 @@ actor CompressionEngine {
         var result = updated
         do {
             let outputURL = try determineOutputURL(for: item, format: nil, quality: quality, overrideExtension: item.fileExtension)
-            try InputNormalizer.sipsReencode(
+            try await InputNormalizer.sipsReencode(
                 url: item.url,
                 format: item.fileExtension,
                 formatOptions: InputNormalizer.sipsFormatOptions(
@@ -305,12 +327,14 @@ actor CompressionEngine {
 
     // MARK: - 进程执行
 
-    /// 执行压缩进程并读取输出。自带 DYLD_LIBRARY_PATH 注入，并捕获 stderr
+    /// 执行压缩进程并返回产物字节数。自带 DYLD_LIBRARY_PATH 注入，并捕获 stderr
     /// 以便失败时把工具的真实报错展示给用户。
+    ///
+    /// 只 stat 输出文件、不把整张图读进内存：批量压缩时每张图都要读一遍 Data 既慢又占内存。
     ///
     /// stderr 必须在进程运行期间异步读取：pngquant/cjpeg 的告警一旦超过管道
     /// 缓冲区（64KB）就会阻塞在 write 上，而旧的实现在进程退出后才读，直接死锁。
-    private func run(_ proc: Process, outputURL: URL) async throws -> Data {
+    private func run(_ proc: Process, outputURL: URL) async throws -> UInt64 {
         if toolResolver.libExists {
             var env = ProcessInfo.processInfo.environment
             env["DYLD_LIBRARY_PATH"] = toolResolver.libDir
@@ -363,10 +387,12 @@ actor CompressionEngine {
             throw CompressionError.skipped
         }
         if status == 0 {
-            guard let data = try? Data(contentsOf: outputURL), !data.isEmpty else {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path),
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value,
+                  size > 0 else {
                 throw CompressionError.outputMissing
             }
-            return data
+            return size
         }
         throw CompressionError.toolFailed(status, stderrText)
     }

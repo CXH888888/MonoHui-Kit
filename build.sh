@@ -193,9 +193,15 @@ fi
 # 存放在 ~/.monohui-kit/github-token，构建时打进 Bundle 资源，App 用它调 GitHub API
 GH_TOKEN_FILE="$HOME/.monohui-kit/github-token"
 if [ -f "$GH_TOKEN_FILE" ]; then
-  cp "$GH_TOKEN_FILE" "$APP_BUNDLE/Contents/Resources/github-token"
+  # 严格模式：token 存在却拷贝失败（权限/磁盘等）必须中止打包。
+  # 不能只打警告继续走：那样会产出「能安装但检查更新永远失败」的包，问题被藏起来。
+  if ! cp "$GH_TOKEN_FILE" "$APP_BUNDLE/Contents/Resources/github-token"; then
+    echo "❌ 无法读取 ${GH_TOKEN_FILE}，中止打包：应用内更新需要 Bundle 内的 github-token" >&2
+    exit 1
+  fi
+  echo "   ✅ 已打包 GitHub token"
 else
-  echo "   ℹ️  未找到 $GH_TOKEN_FILE，应用内「检查更新」在私有仓库上不可用"
+  echo "   ⚠️  未找到 ${GH_TOKEN_FILE}，应用内「检查更新」在私有仓库上不可用"
 fi
 
 # Create PkgInfo

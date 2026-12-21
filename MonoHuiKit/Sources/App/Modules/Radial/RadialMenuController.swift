@@ -33,6 +33,9 @@ final class RadialMenuController {
 
     var isShowing: Bool { isOpen }
 
+    /// 当前会话标识：异步预载选中项回来时用来确认圆环还是同一次唤出
+    var currentSessionID: UUID { sessionID }
+
     /// 唤出圆环。urls 随后通过 `updateURLs` 异步补上，避免等 AppleScript 读完选中项才显示。
     func show(modifiers: NSEvent.ModifierFlags, force: Bool = false) {
         guard force || RadialMenuSettings.shared.enabled else { return }
@@ -70,8 +73,8 @@ final class RadialMenuController {
         AppLog.shared.log("圆环唤出 扇区=\(model.actions.count) 修饰键=\(triggerModifiers.rawValue) alpha=\(effectView?.alphaValue ?? -1) window=\(effectView?.window != nil) mask=\(effectView?.layer?.mask != nil)", category: "Radial", level: .hot)
     }
 
-    func updateURLs(_ urls: [URL]) {
-        guard isOpen else { return }
+    func updateURLs(_ urls: [URL], session: UUID) {
+        guard isOpen, session == sessionID else { return }
         self.urls = urls
     }
 
@@ -139,15 +142,27 @@ final class RadialMenuController {
 
     private func commit() {
         let action = model.selectedAction
-        let targetURLs = urls.isEmpty ? FinderSelection.currentSelection() : urls
+        let preloaded = urls
         close()
 
         guard let action else {
             AppLog.shared.log("圆环关闭：中心区，未执行", category: "Radial")
             return
         }
-        AppLog.shared.log("圆环执行 \(action.id) urls=\(targetURLs.count)", category: "Radial", level: .success)
-        perform(action, urls: targetURLs)
+        guard !preloaded.isEmpty else {
+            // 预载还没回来（或确实没选中文件）：后台读取，读完再执行，
+            // 不能在主线程同步跑 AppleScript——松手到动作开始会被拖慢上百毫秒
+            Task {
+                let targetURLs = await FinderSelection.currentSelectionAsync()
+                await MainActor.run {
+                    AppLog.shared.log("圆环执行 \(action.id) urls=\(targetURLs.count)（兜底读取）", category: "Radial", level: .success)
+                    self.perform(action, urls: targetURLs)
+                }
+            }
+            return
+        }
+        AppLog.shared.log("圆环执行 \(action.id) urls=\(preloaded.count)", category: "Radial", level: .success)
+        perform(action, urls: preloaded)
     }
 
     func close(animated: Bool = true) {

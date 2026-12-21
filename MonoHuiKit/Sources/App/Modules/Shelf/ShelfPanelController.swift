@@ -382,19 +382,21 @@ final class ShelfPanelController {
     // MARK: - 自动隐藏
 
     /// 启动自动隐藏倒计时（有文件时不隐藏，保持固定显示）
+    ///
+    /// 这个方法会被本地鼠标监听在每次 mouseMoved 时调用（每秒几十到上百次），
+    /// 所以不能在这里反复重建 Timer 或写日志——否则鼠标在面板外移动时
+    /// 会持续刷日志、反复 invalidate / 新建定时器。
     func scheduleAutoHide() {
-        cancelAutoHide()
         guard isShown, !isDraggingOver else {
-            AppLog.shared.log("scheduleAutoHide: 跳过 isShown=\(isShown) isDraggingOver=\(isDraggingOver)", category: "Shelf", level: .warn)
+            cancelAutoHide()
             return
         }
         // 最小化模式下不启动自动隐藏（由横条 panel 接管）
         if isMinimized { return }
         // 有文件时固定显示，不启动隐藏
-        if !ShelfStore.shared.items.isEmpty {
-            AppLog.shared.log("scheduleAutoHide: 跳过（有 \(ShelfStore.shared.items.count) 个文件）", category: "Shelf")
-            return
-        }
+        if !ShelfStore.shared.items.isEmpty { return }
+        // 倒计时已在进行：不重置（从鼠标离开面板开始计时）
+        guard autoHideTimer == nil else { return }
         AppLog.shared.log("scheduleAutoHide: 启动 \(autoHideDelay)s 倒计时", category: "Shelf")
         autoHideTimer = Timer.scheduledTimer(withTimeInterval: autoHideDelay, repeats: false) { [weak self] _ in
             DispatchQueue.main.async {

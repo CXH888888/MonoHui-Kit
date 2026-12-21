@@ -192,7 +192,6 @@ final class UpdateService {
                 do {
                     let (tmpURL, response) = try await Self.download(request,
                                                                      session: session,
-                                                                     fallbackTotal: asset.size ?? 0,
                                                                      onProgress: onProgress)
                     guard let http = response as? HTTPURLResponse else {
                         remember("下载失败：服务器响应异常")
@@ -261,16 +260,15 @@ final class UpdateService {
         return requests
     }
 
-    /// 下载单个请求，并通过 `task.progress` 的 KVO 回报进度。
+    /// 下载单个请求，并通过轮询 `task.progress.fractionCompleted` 回报进度。
     ///
     /// 不能用 `URLSession.download(for:)`：那套 async 便捷方法会给任务挂内部 delegate，
-    /// session 级 `didWriteData` 一次都不会回调（实测 15.9MB / 6.7s，回调 0 次），
-    /// 进度条因此永远停在 0。改用 completion-handler 版任务 + KVO 观察 `fractionCompleted`。
+    /// session 级 `didWriteData` 一次都不会回调（实测 15.9MB / 6.7s，回调 0 次）。
+    /// 改用 completion-handler 版任务 + 定时轮询 `fractionCompleted`（见 `ProgressRelay`）。
     private static func download(_ request: URLRequest,
                                  session: URLSession,
-                                 fallbackTotal: Int64,
                                  onProgress: @escaping (Double) -> Void) async throws -> (URL, URLResponse) {
-        let observer = ProgressRelay(fallbackTotal: fallbackTotal, onProgress: onProgress)
+        let observer = ProgressRelay(onProgress: onProgress)
         return try await withCheckedThrowingContinuation { continuation in
             let task = session.downloadTask(with: request) { url, response, error in
                 observer.stop(notifyComplete: error == nil && url != nil)
@@ -442,7 +440,9 @@ final class UpdateService {
         }
     }
 
-    /// PAT：构建时从 ~/.monohui-kit/github-token 打进 Bundle 资源
+    /// PAT：构建时从 ~/.monohui-kit/github-token 打进 Bundle 资源，只认 Bundle 里的这一份。
+    /// 不做运行时回退：Bundle 里没有 token 就说明构建有问题，应直接暴露出来，
+    /// 而不是悄悄读本机文件把问题盖住。
     static func githubToken() -> String? {
         guard let url = Bundle.main.url(forResource: "github-token", withExtension: nil) else { return nil }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
@@ -507,22 +507,24 @@ private final class RedirectStripper: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// 定时读取 `URLSessionTask.progress`，把下载进度回报给 UI。
+/// 定时读取 `URLSessionTask.progress.fractionCompleted`，把下载进度回报给 UI。
 ///
-/// 不用 KVO 观察 `fractionCompleted`：`NSProgress` 会合并高频更新，
-/// 实测 15MB 的 dmg 只回调一两次——面板停在 5% 一动不动，直到下载完成直接跳「正在安装」。
-/// 直接轮询属性读到的一定是最新值，200ms 一次的开销可以忽略。
+/// 两个坑（均已在 macOS 上实测）：
+/// 1. 不用 KVO 观察 `fractionCompleted`：`NSProgress` 会合并高频更新，
+///    15MB 的 dmg 只回调一两次——进度条停在 5% 一动不动，直到下载完成直接跳「正在安装」。
+/// 2. 不能读 `completedUnitCount / totalUnitCount`：completion-handler 版下载任务的
+///    progress 是 5/100 这种粗粒度值（`completedUnitCount` 在下载期间恒为 5，不是字节数）。
+///    除以资产字节数会永远停在 0%，总量未知时则正好是 5%，同样不动。
+/// 直接 200ms 轮询 `fractionCompleted` 拿到的始终是最新值（实测 0.05 → 0.99 平滑上升）。
 ///
 /// 也不用 session 的 `didWriteData`：completion-handler 版任务不会触发 session 级 delegate。
 private final class ProgressRelay: NSObject, @unchecked Sendable {
-    private let fallbackTotal: Int64
     private let onProgress: (Double) -> Void
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
     private var lastReported: Double = -1
 
-    init(fallbackTotal: Int64, onProgress: @escaping (Double) -> Void) {
-        self.fallbackTotal = fallbackTotal
+    init(onProgress: @escaping (Double) -> Void) {
         self.onProgress = onProgress
     }
 
@@ -553,15 +555,11 @@ private final class ProgressRelay: NSObject, @unchecked Sendable {
     }
 
     private func report(_ progress: Progress) {
-        let done = Double(progress.completedUnitCount)
-        // 优先用 Release 里登记的 size：`progress.totalUnitCount` 在握手阶段是 -1，
-        // 中途才可能变成真实值，用它会让进度条先跳一下再回落
-        let total = fallbackTotal > 0
-            ? Double(fallbackTotal)
-            : Double(progress.totalUnitCount)
-        guard total > 0, done > 0 else { return }
+        // 只认 fractionCompleted：completedUnitCount / totalUnitCount 是 5/100 的粗粒度值，
+        // 不是字节数；握手阶段 fractionCompleted 为 0，先忽略，等首包到达再开始上报
+        let fraction = min(1, max(0, progress.fractionCompleted))
+        guard fraction > 0 else { return }
 
-        let fraction = min(1, done / total)
         // 每 0.2% 上报一次，几百次回调级别，不会压满主线程
         lock.lock()
         let shouldReport = fraction - lastReported >= 0.002

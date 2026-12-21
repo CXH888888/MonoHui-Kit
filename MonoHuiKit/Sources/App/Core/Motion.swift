@@ -222,5 +222,42 @@ enum Motion {
         }
     }
 
+    /// 弹窗退场：入场的镜像——淡出 + 下滑，时长与入场相同，缓动用入场的逆曲线（exit）。
+    /// 动画结束后才调用 completion（通常是真正关闭窗口），避免窗口硬切。
+    /// 滑动动画与入场共用同一个 key：退场途中被重新唤起时，`present` 会直接替换掉旧动画。
+    static func dismiss(_ window: NSWindow,
+                        duration: Double = Duration.standard * 2.1,
+                        slide: CGFloat = 24,
+                        completion: @escaping () -> Void) {
+        let layer = window.contentView?.layer
+
+        guard !reduceMotion, window.isVisible else {
+            layer?.removeAnimation(forKey: Self.slideInKey)
+            layer?.transform = CATransform3DIdentity
+            completion()
+            return
+        }
+
+        let seconds = duration * tempo
+        layer?.transform = CATransform3DIdentity
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = seconds
+            ctx.timingFunction = caExit
+            window.animator().alphaValue = 0
+        }, completionHandler: {
+            DispatchQueue.main.async { completion() }
+        })
+
+        if let layer {
+            let animation = CABasicAnimation(keyPath: "transform")
+            animation.fromValue = CATransform3DIdentity
+            animation.toValue = CATransform3DMakeTranslation(0, -slide, 0)
+            animation.duration = seconds
+            animation.timingFunction = caExit
+            layer.add(animation, forKey: Self.slideInKey)
+        }
+    }
+
     private static let slideInKey = "popupSlideIn"
 }

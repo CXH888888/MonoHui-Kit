@@ -256,6 +256,123 @@ struct QuickRenameBatchPopover: View {
         duplicateSuffixes.contains { $0 != nil }
     }
 
+    // MARK: - 预览快照（一次 body 求值只算一次）
+
+    struct BatchPreviewRow: Identifiable {
+        let id: Int
+        let originalName: String
+        let fullNewName: String
+        let dupSuffix: Int?
+        let ext: String
+        let fields: [(key: String, value: String)]
+    }
+
+    struct BatchPreviewSnapshot {
+        let rows: [BatchPreviewRow]
+        let hasDuplicates: Bool
+    }
+
+    /// 预览区每帧渲染都要拿「每个文件的新名字 + 重名序号 + 字段标签」。
+    /// 原先每行都调 `duplicateSuffixes` / `fullNewName`，各自全量扫一遍文件并重复解析文件名
+    /// （每次解析还会 JSON 解码一遍自定义渠道/状态），n 个文件是 O(n²) 次解析——
+    /// 选几十个文件打开弹窗、或在名字输入框里每敲一个字都会明显卡顿。
+    /// 这里一次遍历算完：每个文件只解析一次，重名统计 O(n)。
+    func makePreviewSnapshot() -> BatchPreviewSnapshot {
+        guard !files.isEmpty else { return BatchPreviewSnapshot(rows: [], hasDuplicates: false) }
+
+        let customCh = customChannels
+        let customSt = customStatuses
+        let keys = fieldConfigs.map(\.key)
+
+        // 每个文件只解析一次原文件名
+        var parsed: [[String: String]] = []
+        parsed.reserveCapacity(files.count)
+        for url in files {
+            let p = QuickRenameEngine.parse(
+                fileName: url.lastPathComponent,
+                customChannels: customCh,
+                customStatuses: customSt
+            )
+            parsed.append([
+                "date": p.date,
+                "channel": p.channel,
+                "name": p.name,
+                "version": p.version.map(String.init) ?? "",
+                "status": p.status
+            ])
+        }
+
+        let configByKey = Dictionary(fieldConfigs.map { ($0.key, $0) }, uniquingKeysWith: { _, new in new })
+        func value(_ idx: Int, _ key: String) -> String {
+            guard let cfg = configByKey[key], cfg.enabled else { return "" }
+            if idx < overrides.count, let override = overrides[idx][key], !override.isEmpty {
+                return override
+            }
+            if cfg.mode == .unify { return cfg.unifyValue }
+            return parsed[idx][key] ?? ""
+        }
+
+        var names: [String] = []
+        var exts: [String] = []
+        names.reserveCapacity(files.count)
+        exts.reserveCapacity(files.count)
+        for i in files.indices {
+            let verStr = value(i, "version")
+            names.append(QuickRenameEngine.buildName(
+                date: value(i, "date"),
+                channel: value(i, "channel"),
+                name: value(i, "name"),
+                version: Int(verStr),
+                versionEnabled: !verStr.isEmpty,
+                status: value(i, "status")
+            ))
+            exts.append(files[i].pathExtension)
+        }
+
+        // 重名检测：按最终文件名（含扩展名）统计
+        var counts: [String: Int] = [:]
+        for i in files.indices {
+            counts[names[i] + "." + exts[i], default: 0] += 1
+        }
+        var seen: [String: Int] = [:]
+        var suffixes: [Int?] = []
+        suffixes.reserveCapacity(files.count)
+        for i in files.indices {
+            let key = names[i] + "." + exts[i]
+            if counts[key, default: 0] > 1 {
+                let n = (seen[key] ?? 0) + 1
+                seen[key] = n
+                suffixes.append(n)
+            } else {
+                suffixes.append(nil)
+            }
+        }
+
+        var rows: [BatchPreviewRow] = []
+        rows.reserveCapacity(files.count)
+        for i in files.indices {
+            let dup = suffixes[i]
+            var newName = names[i]
+            if let dup { newName += " \(dup)" }
+            let ext = exts[i]
+            let full = ext.isEmpty ? newName : "\(newName).\(ext)"
+            var fields: [(key: String, value: String)] = []
+            for key in keys {
+                let v = value(i, key)
+                if !v.isEmpty { fields.append((key: key, value: v)) }
+            }
+            rows.append(BatchPreviewRow(
+                id: i,
+                originalName: files[i].lastPathComponent,
+                fullNewName: full,
+                dupSuffix: dup,
+                ext: ext,
+                fields: fields
+            ))
+        }
+        return BatchPreviewSnapshot(rows: rows, hasDuplicates: suffixes.contains { $0 != nil })
+    }
+
     // MARK: - 预览区滚动计算
 
     /// 预览列表最大高度 = 3 行 + 2 个行间距（行高运行时测量）

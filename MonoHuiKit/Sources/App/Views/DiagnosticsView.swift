@@ -87,14 +87,23 @@ struct DiagnosticsView: View {
 
             HStack(spacing: 8) {
                 utilityButton("读 Finder 选中项") {
-                    let urls = FinderSelection.currentSelection()
-                    log.log("手动读取 Finder 选中项：\(urls.count) 个 \(urls.prefix(3).map { $0.lastPathComponent }.joined(separator: ", "))", category: "Finder")
+                    Task {
+                        let urls = await FinderSelection.currentSelectionAsync()
+                        await MainActor.run {
+                            log.log("手动读取 Finder 选中项：\(urls.count) 个 \(urls.prefix(3).map { $0.lastPathComponent }.joined(separator: ", "))", category: "Finder")
+                        }
+                    }
                 }
                 utilityButton("读 Finder 当前目录") {
-                    if let dir = FinderSelection.currentFinderDirectory() {
-                        log.log("手动读取 Finder 当前目录：\(dir.path)", category: "Finder")
-                    } else {
-                        log.log("手动读取 Finder 当前目录失败", category: "Finder", level: .warn)
+                    Task {
+                        let dir = await FinderSelection.currentFinderDirectoryAsync()
+                        await MainActor.run {
+                            if let dir {
+                                log.log("手动读取 Finder 当前目录：\(dir.path)", category: "Finder")
+                            } else {
+                                log.log("手动读取 Finder 当前目录失败", category: "Finder", level: .warn)
+                            }
+                        }
                     }
                 }
                 utilityButton("重新注册热键") {

@@ -186,30 +186,93 @@ struct CompressHUDView: View {
 final class QuickCompressHUDController {
     static let shared = QuickCompressHUDController()
 
+    /// 面板 / 视图 / 模型全部复用：每次快速压缩都新建 NSHostingView + NSPanel
+    /// 要花约 90ms（主线程实测），用户看到的就是「按了快捷键要等一下才滑出来」。
     private var panel: NSPanel?
-    private var model: CompressHUDModel?
+    private var hosting: HUDHostingView<CompressHUDView>?
+    private let model = CompressHUDModel()
+    /// 运行态面板尺寸（首次创建时量一次，后续 begin 直接复位）
+    private var runningSize: NSSize = .zero
     private var cancelHandler: (() -> Void)?
     /// 保留本轮报告，供「点击查看明细」使用
     private var report: CompressionReport?
     /// 倒计时链的世代标记，begin / dismiss 时更新，旧链随即失效
     private var countdownToken = UUID()
+    /// 是否处于显示周期内（避免重复 dismiss）
+    private var isActive = false
+    /// 退场动画世代：begin 后旧退场动画的 completion 不再能把面板收掉
+    private var animationToken = UUID()
 
     private init() {}
 
     func begin(title: String, total: Int, onCancel: @escaping () -> Void) {
-        dismiss(animated: false)
+        // 换 token 让尚未走完的倒计时与退场动画失效
+        countdownToken = UUID()
+        animationToken = UUID()
+        report = nil
+        cancelHandler = onCancel
+        isActive = true
 
-        let model = CompressHUDModel()
         model.title = title
         model.total = total
-        self.model = model
-        self.cancelHandler = onCancel
+        model.completed = 0
+        model.currentFileName = ""
+        model.currentFraction = 0
+        model.phase = .running
+        model.summary = ""
+        model.failedCount = 0
+        model.skippedCount = 0
+        model.countdown = 0
+
+        let panel = ensurePanel()
+        let size = runningSize
+        let screen = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+
+        var targetOrigin = panel.frame.origin
+        var hiddenOrigin = panel.frame.origin
+        if let visible = screen {
+            targetOrigin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 48)
+            // 完全滑到屏幕下沿之外，入场时从下方滑上来（与暂存箱同一套位移 + 淡入）
+            hiddenOrigin = NSPoint(x: targetOrigin.x, y: visible.minY - size.height)
+        }
+
+        if panel.isVisible {
+            // 上一轮面板还在屏上（刚结束 / 正在退场）：直接复位内容和尺寸，不重复滑入
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                panel.animator().setFrame(NSRect(origin: targetOrigin, size: size), display: true)
+                panel.animator().alphaValue = 1
+            }
+            return
+        }
+
+        // 先在隐藏位置就位并置全透明，此时窗口已在屏外，用户看不到
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.setFrame(NSRect(origin: hiddenOrigin, size: size), display: false)
+        panel.alphaValue = 0
+        CATransaction.commit()
+
+        panel.orderFrontRegardless()
+
+        // 位移与透明度一起动：0.35s，ease-enter 出场
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Motion.caDuration(Motion.Duration.standard * 1.45)
+            ctx.timingFunction = Motion.caEnter
+            panel.animator().setFrame(NSRect(origin: targetOrigin, size: size), display: true)
+            panel.animator().alphaValue = 1
+        }
+    }
+
+    /// 首次调用时创建面板与 SwiftUI 视图，之后一直复用
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
 
         let view = CompressHUDView(
             model: model,
             onCancel: { [weak self] in
-                self?.model?.phase = .cancelled
-                self?.model?.summary = "正在取消…"
+                self?.model.phase = .cancelled
+                self?.model.summary = "正在取消…"
                 self?.cancelHandler?()
             },
             onOpenDetail: { [weak self] in
@@ -223,9 +286,11 @@ final class QuickCompressHUDController {
         )
         let hosting = HUDHostingView(rootView: view)
         hosting.layoutSubtreeIfNeeded()
+        let fitting = hosting.fittingSize
+        runningSize = fitting
 
         let panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
+            contentRect: NSRect(origin: .zero, size: fitting),
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
@@ -239,43 +304,28 @@ final class QuickCompressHUDController {
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
 
-        // 屏幕底部居中，避开 Dock
-        var targetOrigin = panel.frame.origin
-        var hiddenOrigin = panel.frame.origin
-        if let screen = NSScreen.main {
-            let size = hosting.fittingSize
-            let visible = screen.visibleFrame
-            targetOrigin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 48)
-            // 完全滑到屏幕下沿之外，入场时从下方滑上来（与暂存箱同一套位移 + 淡入）
-            hiddenOrigin = NSPoint(x: targetOrigin.x, y: visible.minY - size.height)
-        }
-
-        // 先在隐藏位置就位并置全透明，此时窗口已在屏外，用户看不到
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        panel.setFrame(NSRect(origin: hiddenOrigin, size: panel.frame.size), display: false)
-        panel.alphaValue = 0
-        CATransaction.commit()
-
-        panel.orderFrontRegardless()
-
-        // 位移与透明度一起动：0.35s，ease-enter 出场
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = Motion.caDuration(Motion.Duration.standard * 1.45)
-            ctx.timingFunction = Motion.caEnter
-            panel.animator().setFrame(NSRect(origin: targetOrigin, size: panel.frame.size), display: true)
-            panel.animator().alphaValue = 1
-        }
-
+        self.hosting = hosting
         self.panel = panel
+        return panel
     }
 
     func update(_ progress: CompressionProgress) {
-        guard let model else { return }
+        guard isActive else { return }
         model.completed = progress.completed
         model.total = progress.total
         model.currentFileName = progress.currentFileName
         model.currentFraction = progress.currentFraction
+    }
+
+    /// 暂停在等待用户决策的状态（调色板变色弹窗）：不显示倒计时、不自动收起，
+    /// 用户选完格式后由后续的 begin / finish 接管。
+    func waiting(title: String, detail: String) {
+        guard isActive else { return }
+        countdownToken = UUID()
+        model.phase = .running
+        model.title = title
+        model.currentFileName = detail
+        model.currentFraction = 0
     }
 
     /// 结束本轮压缩。
@@ -290,7 +340,7 @@ final class QuickCompressHUDController {
     func finish(report: CompressionReport,
                 successDismissAfter: TimeInterval = 3,
                 issueDismissAfter: TimeInterval = 5) {
-        guard let model else { return }
+        guard isActive else { return }
         self.report = report
         model.phase = .finished
         model.summary = report.summaryLine
@@ -322,7 +372,7 @@ final class QuickCompressHUDController {
             dismiss(animated: true)
             return
         }
-        model?.countdown = remaining
+        model.countdown = remaining
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self else { return }
             self.startCountdown(remaining: remaining - 1, token: token)
@@ -332,14 +382,16 @@ final class QuickCompressHUDController {
     func dismiss(animated: Bool, completion: (() -> Void)? = nil) {
         // 换 token 让尚未走完的倒计时链失效
         countdownToken = UUID()
-        guard let panel else {
+        animationToken = UUID()
+        let token = animationToken
+        guard isActive, let panel else {
+            isActive = false
             completion?()
             return
         }
-        self.panel = nil
-        self.model = nil
-        self.cancelHandler = nil
-        self.report = nil
+        isActive = false
+        cancelHandler = nil
+        report = nil
 
         guard animated else {
             panel.orderOut(nil)
@@ -357,10 +409,17 @@ final class QuickCompressHUDController {
             ctx.timingFunction = Motion.caStandard
             panel.animator().setFrame(hiddenFrame, display: true)
             panel.animator().alphaValue = 0
-        } completionHandler: {
-            panel.orderOut(nil)
-            panel.alphaValue = 1
-            completion?()
+        } completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                // 退场期间又开始了新一轮（begin 换了 token）：不能把新面板收掉
+                guard let self, self.animationToken == token, !self.isActive else {
+                    completion?()
+                    return
+                }
+                panel.orderOut(nil)
+                panel.alphaValue = 1
+                completion?()
+            }
         }
     }
 
@@ -368,7 +427,7 @@ final class QuickCompressHUDController {
     /// HUD 贴屏幕底部，所以保持底边不动、向上生长。
     private func resizeToFit() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, let panel = self.panel, let hosting = panel.contentView else { return }
+            guard let self, let panel = self.panel, let hosting = self.hosting else { return }
             hosting.layoutSubtreeIfNeeded()
             let target = hosting.fittingSize
             guard target.height > 0, abs(panel.frame.height - target.height) > 0.5 else { return }

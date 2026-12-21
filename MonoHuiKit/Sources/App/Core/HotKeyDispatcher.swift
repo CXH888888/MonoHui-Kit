@@ -10,35 +10,48 @@ final class HotKeyDispatcher {
     /// 当前快速压缩任务的取消入口，供 HUD 的「取消」按钮中断
     private var cancelQuickWork: (() -> Void)?
 
+    /// 通知授权每个进程只请求一次，且绝不阻塞热键响应（后台请求，失败不影响主流程）
+    private static var didRequestNotificationAuth = false
+    private func requestNotificationAuthInBackground() {
+        guard !Self.didRequestNotificationAuth else { return }
+        Self.didRequestNotificationAuth = true
+        Task.detached(priority: .utility) {
+            await AppNotification.requestAuthorization()
+        }
+    }
+
     func dispatch(actionId: HotKeyActionId) {
         AppLog.shared.log("收到 actionId=\(actionId.rawValue)（\(actionId.displayName)）", category: "Dispatcher", level: .hot)
 
         // 圆环菜单要「按下即出现」，不能等通知授权与 Finder 选中项的 AppleScript 往返。
-        // 先显示圆环，选中项异步补上；用户移动到扇区通常要几百毫秒，足够读完。
+        // 先显示圆环，选中项在后台线程异步补上（不阻塞淡入动画）。
         if actionId == .radialMenu {
             let modifiers = NSEvent.modifierFlags
             RadialMenuController.shared.show(modifiers: modifiers)
-            Task { @MainActor in
-                let urls = FinderSelection.currentSelection()
-                RadialMenuController.shared.updateURLs(urls)
-                AppLog.shared.log("圆环预载选中项 \(urls.count) 个", category: "Dispatcher")
+            let session = RadialMenuController.shared.currentSessionID
+            Task {
+                let urls = await FinderSelection.currentSelectionAsync()
+                await MainActor.run {
+                    RadialMenuController.shared.updateURLs(urls, session: session)
+                    if RadialMenuController.shared.isShowing {
+                        AppLog.shared.log("圆环预载选中项 \(urls.count) 个", category: "Dispatcher")
+                    }
+                }
             }
             return
         }
 
-        Task { @MainActor in
-            // 确保有通知权限（accessory 常驻模式下也需要能弹通知提示）
-            await AppNotification.requestAuthorization()
+        requestNotificationAuthInBackground()
 
-            // 给 Finder 一点时间确保选中状态稳定（热键触发瞬间可能有竞态）
-            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1s
-            var urls = FinderSelection.currentSelection()
+        Task { @MainActor in
+            // 选中项在后台线程读取：AppleScript / AX 是同步 IPC，放主线程会卡住 HUD / 弹窗出现。
+            // 不再固定 sleep 0.1s；只有读不到时才短等重试一次（覆盖热键触发瞬间的选区竞态）。
+            var urls = await FinderSelection.currentSelectionAsync()
             AppLog.shared.log("首次读取选中项：\(urls.count) 个", category: "Dispatcher")
 
-            // 首次读取为空时，再等 0.15s 重试一次（AppleScript 偶发延迟）
             if urls.isEmpty {
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                urls = FinderSelection.currentSelection()
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                urls = await FinderSelection.currentSelectionAsync()
                 AppLog.shared.log("重试读取选中项：\(urls.count) 个", category: "Dispatcher")
             }
 
@@ -137,10 +150,19 @@ final class HotKeyDispatcher {
         let fmtRaw = defaults.string(forKey: "quickFormat") ?? CompressionFormat.jpeg.rawValue
         let format = CompressionFormat(rawValue: fmtRaw) ?? .jpeg
 
-        let imageURLs = urls.filter { ImageItem.isSupportedImage($0) }
-        let videoURLs = urls.filter { VideoItem.isSupportedVideo($0) }
-        let otherURLs = urls.filter {
-            !ImageItem.isSupportedImage($0) && !VideoItem.isSupportedVideo($0)
+        // 单遍分类：原先三个 filter 会对每个 URL 重复判定 2~3 次类型
+        var imageURLs: [URL] = []
+        var videoURLs: [URL] = []
+        var otherURLs: [URL] = []
+        imageURLs.reserveCapacity(urls.count)
+        for url in urls {
+            if ImageItem.isSupportedImage(url) {
+                imageURLs.append(url)
+            } else if VideoItem.isSupportedVideo(url) {
+                videoURLs.append(url)
+            } else {
+                otherURLs.append(url)
+            }
         }
 
         // 只选了视频：直接走视频压缩，别让用户以为功能坏了
@@ -170,6 +192,19 @@ final class HotKeyDispatcher {
         let items = imageURLs.map { ImageItem(url: $0) }
         let totalCount = urls.count
 
+        // 调色板变色预检：只对目标格式为有损 PNG / GIF 的图片做（其余格式不走调色板量化，零开销）。
+        // 检测到按当前设置压缩会出色块时弹窗让用户选格式；选「仍按原设置」或未命中则原样压缩。
+        guard let overrides = await resolvePaletteRisk(
+            items: items, format: format, quality: quality,
+            keepOriginal: keepOriginal, resolver: resolver
+        ) else {
+            // 用户在格式选择弹窗（或预检阶段）取消：收起浮层，结束本轮
+            await MainActor.run {
+                QuickCompressHUDController.shared.dismiss(animated: true)
+            }
+            return
+        }
+
         await MainActor.run {
             QuickCompressHUDController.shared.begin(
                 title: "正在压缩图片",
@@ -184,6 +219,7 @@ final class HotKeyDispatcher {
                 format: format,
                 quality: quality,
                 keepOriginal: keepOriginal,
+                overrides: overrides,
                 onProgress: { progress in
                     Task { @MainActor in
                         QuickCompressHUDController.shared.update(progress)
@@ -243,6 +279,133 @@ final class HotKeyDispatcher {
 
         // 明细只由用户点面板上的「查看明细」触发（见 QuickCompressHUD），这里不自动弹窗。
         // 早先失败时是自动弹的，结果用户没点也会冒出结果窗口。
+    }
+
+    // MARK: - 调色板变色预检（快速压缩）
+
+    /// 压缩前预检「按当前设置压成有损 PNG / GIF 会不会变色」。
+    ///
+    /// 检测方式见 `PaletteRiskDetector`：512px 缩略图上用同档参数预演，统计饱和区色差与色偏，
+    /// 约 0.4 秒/张，不用等真压完 30 秒才发现变色。
+    ///
+    /// - Returns: 每个受影响文件的覆盖压缩参数；空字典表示全部按 App 设置压缩；
+    ///            `nil` 表示用户取消（弹窗取消 / 预检阶段取消 HUD）。
+    private func resolvePaletteRisk(
+        items: [ImageItem],
+        format: CompressionFormat,
+        quality: QualityLevel,
+        keepOriginal: Bool,
+        resolver: ToolResolver
+    ) async -> [UUID: CompressionOverride]? {
+        // 只检查真正会走调色板量化、且不会被引擎直接跳过的文件
+        var requests: [PaletteRiskCheckRequest] = []
+        for item in items {
+            if CompressionNaming.skipCompressedEnabled,
+               CompressionNaming.imageTag(inFileName: item.fileName) != nil { continue }
+            let target: CompressionFormat
+            if keepOriginal {
+                // HEIC / TIFF 等未知图片格式走 sips 重编码或直接跳过，不会进调色板量化
+                guard let sourceFormat = item.estimatedFormat else { continue }
+                target = sourceFormat
+            } else {
+                target = format
+            }
+            guard PaletteRiskDetector.needsCheck(target: target, quality: quality) else { continue }
+            requests.append(PaletteRiskCheckRequest(itemID: item.id, url: item.url, target: target))
+        }
+        guard !requests.isEmpty else { return [:] }
+
+        let checkStarted = Date()
+        await MainActor.run {
+            QuickCompressHUDController.shared.begin(
+                title: "正在检查色彩",
+                total: requests.count,
+                onCancel: { [weak self] in self?.cancelQuickWork?() }
+            )
+        }
+
+        let checkWork = Task {
+            await PaletteRiskDetector.checkAll(
+                requests: requests,
+                quality: quality,
+                toolResolver: resolver,
+                onProgress: { completed, total, name in
+                    Task { @MainActor in
+                        QuickCompressHUDController.shared.update(CompressionProgress(
+                            completed: completed, total: total, currentFileName: name))
+                    }
+                }
+            )
+        }
+        cancelQuickWork = { checkWork.cancel() }
+        let risks = await checkWork.value
+        cancelQuickWork = nil
+        if checkWork.isCancelled {
+            AppLog.shared.log("调色板预检已取消", category: "Compress")
+            return nil
+        }
+
+        let risky = risks.filter(\.isRisky)
+        let elapsed = String(format: "%.2fs", Date().timeIntervalSince(checkStarted))
+        AppLog.shared.log("调色板预检完成 \(risks.count) 张 / 命中 \(risky.count) 张（\(elapsed)）", category: "Compress")
+        for risk in risky {
+            AppLog.shared.log("调色板预检命中 \(risk.fileName)：\(risk.metricsText)", category: "Compress", level: .warn)
+        }
+        guard !risky.isEmpty else { return [:] }
+
+        // 记住的选择（格式 + 质量）直接生效，不再弹窗；未记住质量时默认用快速压缩的质量档
+        let defaults = UserDefaults.standard
+        let choice: PaletteRiskChoice
+        var chosenQuality = quality
+        if let raw = defaults.string(forKey: PaletteRiskChoice.defaultsKey),
+           let remembered = PaletteRiskChoice(rawValue: raw) {
+            choice = remembered
+            if let qRaw = defaults.string(forKey: PaletteRiskChoice.qualityDefaultsKey),
+               let savedQuality = QualityLevel(rawValue: qRaw) {
+                chosenQuality = savedQuality
+            }
+            AppLog.shared.log("调色板预检沿用已记住的选择：\(remembered.title) · \(chosenQuality.displayName)", category: "Compress")
+        } else {
+            let settingText = Self.quickSettingText(format: format, quality: quality, keepOriginal: keepOriginal)
+            let summary = PaletteRiskSummary(
+                files: risky, totalImageCount: items.count,
+                settingText: settingText, defaultQuality: quality
+            )
+            await MainActor.run {
+                QuickCompressHUDController.shared.waiting(title: "等待选择格式", detail: "检测到按当前设置压缩会出现色块")
+            }
+            cancelQuickWork = { PaletteRiskDialogController.shared.cancel() }
+            let picked: (choice: PaletteRiskChoice?, quality: QualityLevel?, remember: Bool) = await withCheckedContinuation { continuation in
+                PaletteRiskDialogController.shared.show(summary: summary) { pickedChoice, pickedQuality, remember in
+                    continuation.resume(returning: (pickedChoice, pickedQuality, remember))
+                }
+            }
+            cancelQuickWork = nil
+            guard let pickedChoice = picked.choice else {
+                AppLog.shared.log("调色板预检弹窗被取消，终止快速压缩", category: "Compress")
+                return nil
+            }
+            choice = pickedChoice
+            chosenQuality = picked.quality ?? quality
+            if picked.remember {
+                defaults.set(pickedChoice.rawValue, forKey: PaletteRiskChoice.defaultsKey)
+                defaults.set(chosenQuality.rawValue, forKey: PaletteRiskChoice.qualityDefaultsKey)
+                AppLog.shared.log("已记住调色板处理选择：\(pickedChoice.title) · \(chosenQuality.displayName)", category: "Compress")
+            }
+        }
+
+        var overrides: [UUID: CompressionOverride] = [:]
+        if let override = choice.override(quality: chosenQuality) {
+            for risk in risky { overrides[risk.itemID] = override }
+        }
+        AppLog.shared.log("调色板处理选择=\(choice.title)（\(chosenQuality.displayName)）覆盖 \(overrides.count) 张（其余 \(max(0, items.count - risky.count)) 张按原设置）", category: "Compress")
+        return overrides
+    }
+
+    /// 弹窗里展示的「当前设置」描述
+    private static func quickSettingText(format: CompressionFormat, quality: QualityLevel, keepOriginal: Bool) -> String {
+        let formatPart = keepOriginal ? "保持原格式" : format.displayName
+        return "\(formatPart) · \(quality.displayName)"
     }
 
     /// 视频快速压缩（无窗口，带浮动进度）
@@ -318,7 +481,9 @@ final class HotKeyDispatcher {
         // 先关闭已存在的弹窗窗口，防止重复堆积
         // 注意：必须在设置 preloadedURLs 之前关闭，因为 close() 会触发 windowWillClose，
         // 里面会清空 preloadedURLs。如果先设置 urls 再 close，urls 会被清空
-        let existingPopups = NSApp.windows.filter { $0.level == .screenSaver }
+        // 只关可见的：复用池里隐藏的旧外壳（level 同样是 screenSaver）不能被当成弹窗关掉，
+        // 否则会误触发它的关闭回调（恢复前台 / 恢复主窗口）
+        let existingPopups = NSApp.windows.filter { $0.level == .screenSaver && $0.isVisible }
         if !existingPopups.isEmpty {
             AppLog.shared.log("发现 \(existingPopups.count) 个已存在的弹窗窗口，关闭", category: "Dispatcher")
             for window in existingPopups {
@@ -336,19 +501,53 @@ final class HotKeyDispatcher {
 
         AppLog.shared.log("创建独立窗口 module=\(module) urls=\(urls.count)", category: "Dispatcher")
         if module == "compress" {
-            openStandaloneWindow(view: InteractivePopover().environment(state))
+            openStandaloneWindow(
+                view: InteractivePopover().environment(state),
+                moduleKey: "compress",
+                fixedSize: CGSize(width: 580, height: 470)
+            )
         } else if module == "quickrename" {
-            openStandaloneWindow(view: QuickRenamePopover().environment(state))
+            openStandaloneWindow(
+                view: QuickRenamePopover().environment(state),
+                moduleKey: "quickrename",
+                fixedSize: nil
+            )
         } else if module == "quickrenamebatch" {
-            openStandaloneWindow(view: QuickRenameBatchPopover().environment(state))
+            openStandaloneWindow(
+                view: QuickRenameBatchPopover().environment(state),
+                moduleKey: "quickrenamebatch",
+                fixedSize: nil
+            )
         } else {
-            openStandaloneWindow(view: DateFolderPopover().environment(state))
+            // DateFolderPopover 高度随是否有选中文件变化（430 / 380）
+            openStandaloneWindow(
+                view: DateFolderPopover().environment(state),
+                moduleKey: "datefolder",
+                fixedSize: CGSize(width: 480, height: urls.isEmpty ? 380 : 430)
+            )
         }
     }
 
     /// 当前唯一允许存在的弹窗。连点快捷键 / 服务与快捷键同时触发时，
     /// 只靠「遍历 NSApp.windows 按 level 过滤」会漏掉刚创建还没上屏的那个，于是叠出两块。
     private static weak var currentPopup: NSWindow?
+
+    /// 可复用的弹窗外壳：窗口 + 毛玻璃容器 + hosting controller 常驻，
+    /// 每次唤起只换 rootView（外层包一个变化的 `.id` 以重置各弹窗的 @State）并重新定位。
+    /// 原先每次唤起都新建 NSHostingController + PopupChrome + NSWindow 并同步算 fittingSize，
+    /// 日志实测要 76~130ms，弹窗因此慢半拍。
+    private final class PopupShell {
+        let window: PopupWindow
+        let hosting: NSHostingController<AnyView>
+
+        init(window: PopupWindow, hosting: NSHostingController<AnyView>) {
+            self.window = window
+            self.hosting = hosting
+        }
+    }
+
+    private static var popupShells: [String: PopupShell] = [:]
+    private static var popupSession = 0
 
     /// 当前弹窗窗口。弹窗视图在 onAppear 里必须用这个精确定位自己所在的窗口——
     /// 不能用 `NSApp.windows.first(where: { $0.level == .screenSaver })`：
@@ -394,9 +593,11 @@ final class HotKeyDispatcher {
     /// 否则本 App 仍是 active，焦点会落到主窗口上，看起来就是「关掉弹窗又冒出主界面」。
     private static var previousFrontmost: NSRunningApplication?
 
-    /// 弹窗期间临时收起的主窗口，弹窗关闭后原样恢复。
+    /// 弹窗期间临时收起的主窗口（弹窗关闭后**不恢复显示**：只清空记录）。
     /// 弹窗要拿键盘焦点就必须 `NSApp.activate`，而激活会把 App 的所有窗口一起抬到前台，
-    /// 用户正开着的主界面就会跟着跳到最前面——只能先把它收起来，关弹窗时再放回去。
+    /// 用户正开着的主界面就会跟着跳到最前面——只能先把它收起来。
+    /// 之前关弹窗时会把这些窗口 orderFront 回来，结果就是「关掉弹窗主界面闪一下/又冒出来」，
+    /// 所以现在关闭后保持隐藏，直接把前台还给 Finder。
     private static var suspendedWindows: [NSWindow] = []
 
     private static func suspendMainWindows() {
@@ -407,10 +608,26 @@ final class HotKeyDispatcher {
         AppLog.shared.log("弹窗期间临时收起主窗口 \(targets.count) 个", category: "Dispatcher")
     }
 
-    private static func restoreSuspendedWindows() {
-        guard !suspendedWindows.isEmpty else { return }
-        for window in suspendedWindows { window.orderFront(nil) }
-        suspendedWindows = []
+    /// 弹窗呈现前调用：记录前台 App（一般是 Finder）并临时收起主窗口。
+    /// 快速压缩的调色板变色弹窗与交互弹窗共用，保证关闭后都回到 Finder、不闪主窗口。
+    static func preparePopupActivation() {
+        // 记录前台 App（必须在 NSApp.activate 之前）。
+        // 若此刻前台仍是自己（上一块弹窗刚关、归还前台还在路上），保留上一次记录的值，
+        // 否则关掉新弹窗后焦点回不到 Finder。
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousFrontmost = front
+        }
+        suspendMainWindows()
+    }
+
+    /// 弹窗关闭后调用：把前台还给唤起前的 App；弹窗期间收起的主窗口保持隐藏（不 orderFront）。
+    static func finishPopupActivation() {
+        restoreFrontmost(previousFrontmost)
+        if !suspendedWindows.isEmpty {
+            AppLog.shared.log("弹窗关闭：主窗口保持隐藏 \(suspendedWindows.count) 个，前台还给 Finder", category: "Dispatcher")
+            suspendedWindows = []
+        }
     }
 
     private static func restoreFrontmost(_ app: NSRunningApplication?) {
@@ -420,25 +637,22 @@ final class HotKeyDispatcher {
         app.activate(options: [])
     }
 
-    private func openStandaloneWindow<V: View>(view: V) {
+    private func openStandaloneWindow<V: View>(view: V, moduleKey: String, fixedSize: CGSize?) {
         // 先收掉上一块（不管是哪条路径创建的）
         if let previous = Self.currentPopup {
-            previous.orderOut(nil)
-            previous.close()
+            if previous.isVisible {
+                previous.orderOut(nil)
+                previous.close()
+            }
             Self.currentPopup = nil
-        }
-        for stale in NSApp.windows where stale.identifier?.rawValue == "InteractivePopup" {
-            stale.orderOut(nil)
-            stale.close()
         }
 
         // 不收起主窗口：用户可能正开着设置界面，弹窗只是叠在上面。
         // （之前为了消除「两个窗口」把它 orderOut 了，但真因是旧弹窗被 onAppear 复活，
         //   现在那个已经修掉，没必要再动用户的窗口，也不该切 activationPolicy 把 Dock 图标藏了。）
 
-        // 记录前台 App（必须在 NSApp.activate 之前）
-        Self.previousFrontmost = NSWorkspace.shared.frontmostApplication
-        Self.suspendMainWindows()
+        // 记录前台 App 并临时收起主窗口（必须在 NSApp.activate 之前）
+        Self.preparePopupActivation()
 
         // 系统窗口阴影对无边框窗口是按内容 alpha 生成的，半径固定，压在这块薄面板上显得很重。
         // 关掉窗口阴影，改由 SwiftUI 自绘一圈淡阴影；四周留出 24pt 透明边距给阴影落位。
@@ -453,62 +667,94 @@ final class HotKeyDispatcher {
             .overlay(shape.strokeBorder(Color.appleDivider, lineWidth: 0.5))
             .padding(shadowInset)
 
-        let hosting = NSHostingController(rootView: content)
-        let window = PopupWindow(contentViewController: hosting)
-        // 无边框：之前用 .titled 保留红色关闭按钮，但会带一条系统标题栏，观感很突兀。
-        // 关闭由右上角关闭按钮 / Esc 负责（见 PopoverCloseButton、PopupWindow.cancelOperation）。
-        window.styleMask = [.borderless, .fullSizeContentView]
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.isReleasedWhenClosed = false
-        window.isMovableByWindowBackground = true
-        window.hidesOnDeactivate = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        // 标记为弹窗窗口（windowWillClose 用此判断）
-        window.identifier = NSUserInterfaceItemIdentifier("InteractivePopup")
-        Self.currentPopup = window
+        Self.popupSession &+= 1
+        let session = Self.popupSession
 
-        // 内容搬进容器，容器最底层放「阴影 + 毛玻璃」
-        if let oldContent = window.contentView {
-            let hostView = oldContent
-            let container = NSView(frame: hostView.bounds)
-            container.wantsLayer = true
-            hostView.removeFromSuperview()
-            hostView.frame = container.bounds
-            hostView.autoresizingMask = [.width, .height]
-            let chrome = PopupChrome(frame: container.bounds)
-            chrome.autoresizingMask = [.width, .height]
-            container.addSubview(chrome)
-            container.addSubview(hostView)
-            window.contentView = container
+        let isReused = Self.popupShells[moduleKey] != nil
+        let shell: PopupShell
+        if let cached = Self.popupShells[moduleKey] {
+            shell = cached
+        } else {
+            let hosting = NSHostingController(rootView: AnyView(EmptyView()))
+            let window = PopupWindow(contentViewController: hosting)
+            // 无边框：之前用 .titled 保留红色关闭按钮，但会带一条系统标题栏，观感很突兀。
+            // 关闭由右上角关闭按钮 / Esc 负责（见 PopoverCloseButton、PopupWindow.cancelOperation）。
+            window.styleMask = [.borderless, .fullSizeContentView]
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = false
+            window.isReleasedWhenClosed = false
+            window.isMovableByWindowBackground = true
+            window.hidesOnDeactivate = false
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            // 标记为弹窗窗口（windowWillClose 用此判断）
+            window.identifier = NSUserInterfaceItemIdentifier("InteractivePopup")
+
+            // 内容搬进容器，容器最底层放「阴影 + 毛玻璃」
+            if let oldContent = window.contentView {
+                let hostView = oldContent
+                let container = NSView(frame: hostView.bounds)
+                container.wantsLayer = true
+                hostView.removeFromSuperview()
+                hostView.frame = container.bounds
+                hostView.autoresizingMask = [.width, .height]
+                let chrome = PopupChrome(frame: container.bounds)
+                chrome.autoresizingMask = [.width, .height]
+                container.addSubview(chrome)
+                container.addSubview(hostView)
+                window.contentView = container
+            }
+
+            // 关闭回调只挂一次：摘掉 Esc 监听、把前台还给 Finder（主窗口保持隐藏，不再弹回来）
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                   object: window,
+                                                   queue: .main) { [weak window] _ in
+                guard let window else { return }
+                if let monitor = window.escMonitor {
+                    NSEvent.removeMonitor(monitor)
+                    window.escMonitor = nil
+                }
+                MainActor.assumeIsolated {
+                    Self.finishPopupActivation()
+                }
+            }
+
+            shell = PopupShell(window: window, hosting: hosting)
+            Self.popupShells[moduleKey] = shell
         }
+
+        let window = shell.window
+        let hosting = shell.hosting
+        // 先登记当前弹窗再换 rootView：视图 onAppear 会通过 popupWindow 找窗口校准
+        Self.currentPopup = window
+        // 换新 rootView：.id(session) 让 SwiftUI 丢弃上一次的 @State（输入框内容、选中项等）
+        hosting.rootView = AnyView(content.id(session))
 
         // 去掉标题栏后没有红色关闭按钮了，Esc 是唯一的取消方式。
         // 只靠 NSWindow.cancelOperation 不够稳（焦点在输入框或 SwiftUI 视图里会被吃掉），
         // 这里再挂一个本地按键监听，窗口关闭时摘掉。
-        let escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53, window.isKeyWindow else { return event }
+        if let oldMonitor = window.escMonitor {
+            NSEvent.removeMonitor(oldMonitor)
+            window.escMonitor = nil
+        }
+        window.escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
+            guard let window, event.keyCode == 53, window.isKeyWindow else { return event }
             window.close()
             return nil
         }
-        // 唤起弹窗前的前台 App。弹窗关掉后把前台还给它——
-        // 否则 App 仍是 active，焦点会落到主窗口上，用户看到的就是「关掉弹窗又冒出主界面」。
-        let previousApp = Self.previousFrontmost
-        if let escMonitor {
-            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
-                                                   object: window,
-                                                   queue: .main) { _ in
-                NSEvent.removeMonitor(escMonitor)
-                Self.restoreFrontmost(previousApp)
-                Self.restoreSuspendedWindows()
-            }
-        }
 
-        // 先设置内容大小，确保 frame 计算正确
-        let fitting = hosting.view.fittingSize
-        window.setContentSize(fitting)
-        AppLog.shared.log("独立窗口创建 size=\(Int(fitting.width))x\(Int(fitting.height))", category: "Dispatcher")
+        // 尺寸：固定尺寸的弹窗直接按已知内容尺寸设窗口，省掉一次同步 SwiftUI 布局（fittingSize）；
+        // 自适应高度的弹窗（快速改名 / 批量改名）仍需量一次内容尺寸
+        let contentSize: NSSize
+        if let fixedSize {
+            contentSize = NSSize(width: fixedSize.width + 2 * shadowInset,
+                                 height: fixedSize.height + 2 * shadowInset)
+        } else {
+            hosting.view.layoutSubtreeIfNeeded()
+            contentSize = hosting.view.fittingSize
+        }
+        window.setContentSize(contentSize)
+        AppLog.shared.log("独立窗口就绪 module=\(moduleKey) size=\(Int(contentSize.width))x\(Int(contentSize.height)) reused=\(isReused)", category: "Dispatcher")
 
         // 定位到 Finder 窗口附近
         FinderSelection.positionWindowNearFinder(window)
@@ -552,12 +798,53 @@ final class HotKeyDispatcher {
 ///
 /// `.borderless` 的 NSWindow 默认 `canBecomeKey == false`，里面的输入框会完全收不到键盘，
 /// 所以必须显式放开；同时接管 Esc 关闭——去掉标题栏后用户没有红色关闭按钮可点。
+///
+/// 关闭时默认播放与入场镜像的退场动画（淡出 + 下滑，见 `Motion.dismiss`），
+/// 动画结束后才真正 `super.close()` 触发 willClose 回调。
 final class PopupWindow: NSWindow {
+    /// 弹窗当前的本地 Esc 监听，窗口关闭时摘掉
+    var escMonitor: Any?
+    /// 关闭时是否播放退场动画（默认开启；需要「立即消失」的路径先 orderOut 再 close 即可绕过）
+    var animatesClose = true
+
+    private var isAnimatingClose = false
+    /// 退场动画途中窗口被重新唤起时递增，作废尚未执行的关闭
+    private var closeGeneration = 0
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
     override func cancelOperation(_ sender: Any?) {
         close()
+    }
+
+    override func close() {
+        guard animatesClose, isVisible, !isAnimatingClose else {
+            closeImmediately()
+            return
+        }
+        isAnimatingClose = true
+        closeGeneration += 1
+        let generation = closeGeneration
+        Motion.dismiss(self) { [weak self] in
+            guard let self, self.closeGeneration == generation, self.isAnimatingClose else { return }
+            self.isAnimatingClose = false
+            self.closeImmediately()
+            // 窗口壳会被复用：隐藏后把透明度复位，避免下次入场从 0 开始
+            self.alphaValue = 1
+        }
+    }
+
+    override func makeKeyAndOrderFront(_ sender: Any?) {
+        // 退场动画还没走完又被重新唤起：作废那次关闭，恢复正常显示
+        closeGeneration += 1
+        isAnimatingClose = false
+        super.makeKeyAndOrderFront(sender)
+    }
+
+    /// 真正关闭（不带动画）。单独包一层是因为 escaping closure 里不能直接写 `super.close()`
+    private func closeImmediately() {
+        super.close()
     }
 }
 

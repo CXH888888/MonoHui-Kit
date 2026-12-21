@@ -176,6 +176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 不影响此标志——此标志只在 applicationDidFinishLaunching 时根据初始 module 判断。
     var isLaunchedByServiceMenu: Bool = false
 
+    /// 调试自测进程（--selftest-*）：退出时不做中转站清理，避免影响正在运行的主进程
+    var isSelfTest: Bool = false
+
     override init() {
         super.init()
         AppDelegate.shared = self
@@ -223,6 +226,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // 调试入口：调色板变色预检自测。
+        // 用法：MonoHuiKit --selftest-palette <图片路径>...（按中 / 最高两档各跑一次，打印指标与判定）
+        if let paletteIndex = args.firstIndex(of: "--selftest-palette") {
+            isSelfTest = true
+            NSApp.setActivationPolicy(.prohibited)
+            let paths = args[(paletteIndex + 1)...].filter {
+                !$0.hasPrefix("-") && FileManager.default.fileExists(atPath: $0)
+            }
+            Task {
+                let resolver = ToolResolver()
+                let requests = paths.compactMap { path -> PaletteRiskCheckRequest? in
+                    let url = URL(fileURLWithPath: path)
+                    let item = ImageItem(url: url)
+                    guard let fmt = item.estimatedFormat,
+                          PaletteRiskDetector.needsCheck(target: fmt, quality: .medium) else { return nil }
+                    return PaletteRiskCheckRequest(itemID: item.id, url: url, target: fmt)
+                }
+                for level in [QualityLevel.medium, .highest] {
+                    let started = Date()
+                    let risks = await PaletteRiskDetector.checkAll(
+                        requests: requests, quality: level, toolResolver: resolver)
+                    let elapsed = String(format: "%.2fs", Date().timeIntervalSince(started))
+                    for risk in risks {
+                        print("[palette] \(level.shortLabel) \(risk.fileName): risky=\(risk.isRisky) \(risk.metricsText)")
+                    }
+                    print("[palette] \(level.shortLabel) 共 \(risks.count) 张，耗时 \(elapsed)")
+                }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        // 调试入口：快速压缩整链路自测（不走服务菜单转发，直接在本进程执行，便于验证新代码）。
+        // 用法：MonoHuiKit --selftest-quick <图片路径>...（可配合 -paletteRiskChoice jpeg 预置记住的选择）
+        if let quickIndex = args.firstIndex(of: "--selftest-quick") {
+            isSelfTest = true
+            NSApp.setActivationPolicy(.prohibited)
+            let paths = args[(quickIndex + 1)...].filter {
+                !$0.hasPrefix("-") && FileManager.default.fileExists(atPath: $0)
+            }
+            Task {
+                await HotKeyDispatcher.shared.runQuickCompress(urls: paths.map { URL(fileURLWithPath: $0) })
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         // 调试入口：窗口去重自测。
         // 关掉全部主窗口 → 用 /usr/bin/open 触发一次真实的 reopen → 统计可见主窗口数。
         // 正常结果应为 1。用于验证「关闭主窗口后点 Dock / 菜单栏会不会开出两个窗口」。
@@ -246,7 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if module == "compress" && moduleArgs["mode"] == "quick" {
             NSApp.setActivationPolicy(.prohibited)
             Task {
-                await AppNotification.requestAuthorization()
+                // 通知授权不阻塞压缩启动：后台请求，HUD 立刻出现
+                Task.detached(priority: .utility) { await AppNotification.requestAuthorization() }
                 await HotKeyDispatcher.shared.runQuickCompress(urls: urls)
                 await Self.waitForResultWindowIfNeeded()
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -255,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if module == "video" && moduleArgs["mode"] == "quick" {
             NSApp.setActivationPolicy(.prohibited)
             Task {
-                await AppNotification.requestAuthorization()
+                Task.detached(priority: .utility) { await AppNotification.requestAuthorization() }
                 await HotKeyDispatcher.shared.runQuickVideoCompress(urls: urls)
                 await Self.waitForResultWindowIfNeeded()
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -560,7 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appState.module = ""
             appState.moduleArgs = [:]
         }
-        showMainWindow()
+        showMainWindow(waitForSwiftUI: true)
         return true
     }
 
@@ -579,7 +631,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let fallbackWindowID = "MainWindowFallback"
 
     /// 激活 App 并显示主窗口：已有则置前（含最小化还原），没有则新建
-    private func showMainWindow() {
+    ///
+    /// - Parameter waitForSwiftUI: 仅系统 reopen（`open -a` / 点 Dock）需要等 SwiftUI 的
+    ///   WindowGroup 补建窗口；App 内部调用（圆环「格式转化」、菜单栏入口等）不会触发
+    ///   SwiftUI 建窗，空等 6 帧（0.72s）只会让窗口晚出现将近一秒。
+    private func showMainWindow(waitForSwiftUI: Bool = false) {
         // 登录自启的抑制期内忽略一切「显示主窗口」请求（含系统补发的 reopen），
         // 否则会与 SwiftUI 自己创建的窗口叠成两个。
         if let until = suppressMainWindowUntil, Date() < until {
@@ -595,6 +651,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
             enforceSingleMainWindow()
+            return
+        }
+
+        if !waitForSwiftUI {
+            AppLog.shared.log("无可用主窗口，立即创建", category: "App")
+            createMainWindow()
             return
         }
 
@@ -746,6 +808,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// App 退出时清理中转站临时文件
     func applicationWillTerminate(_ notification: Notification) {
+        // 服务菜单子进程（含已转发给主进程后立刻退出的助手进程）不持有中转站状态：
+        // 它看到的 items 为空，若照常清理会把主进程暂存箱里超过 5 个的文件当成孤儿移进 .history
+        guard !isLaunchedByServiceMenu, !isSelfTest else { return }
         let cleanupOnExit = UserDefaults.standard.object(forKey: "shelf_cleanup_on_exit") as? Bool ?? true
         if cleanupOnExit {
             ShelfStore.shared.cleanupUnlockedOnExit()

@@ -43,18 +43,6 @@ struct DateFolderPopover: View {
         state.preloadedURLs.count
     }
 
-    /// 创建目录的位置：优先用 Finder 当前窗口目录（用户"目前打开的文件位置"）
-    private var targetDirectory: URL? {
-        if let dir = FinderSelection.currentFinderDirectory() {
-            return dir
-        }
-        // fallback：用选中文件所在目录
-        if let firstURL = state.preloadedURLs.first {
-            return firstURL.deletingLastPathComponent()
-        }
-        return nil
-    }
-
     private let dateFormats: [(label: String, format: String)] = [
         ("月日", "MMdd"),
         ("年月", "yyMM"),
@@ -406,23 +394,36 @@ struct DateFolderPopover: View {
         }
         isCreating = true
         let urls = state.preloadedURLs
+        let fileCount = urls.count
         let name = finalName
         let shouldMove = moveSelected && selectedFileCount > 0
-        let directory = targetDirectory
 
         Task {
-            do {
-                if let dir = directory {
-                    _ = try DateFolderEngine.runInteractiveInDirectory(
-                        directory: dir, urls: urls, name: name, moveSelectedFiles: shouldMove
-                    )
-                } else {
-                    _ = try DateFolderEngine.runInteractive(
-                        urls: urls, name: name, moveSelectedFiles: shouldMove
-                    )
+            // 目录探测（AppleScript）与创建/移动/osascript 全部离开主线程：
+            // 之前在 MainActor 的 Task 里同步跑 osascript + waitUntilExit，会直接卡住弹窗
+            let directory = await FinderSelection.currentFinderDirectoryAsync()
+            let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    if let dir = directory {
+                        let url = try DateFolderEngine.runInteractiveInDirectory(
+                            directory: dir, urls: urls, name: name, moveSelectedFiles: shouldMove
+                        )
+                        return .success(url)
+                    } else {
+                        let url = try DateFolderEngine.runInteractive(
+                            urls: urls, name: name, moveSelectedFiles: shouldMove
+                        )
+                        return .success(url)
+                    }
+                } catch {
+                    return .failure(error)
                 }
-                await MainActor.run {
-                    let bodySuffix = shouldMove ? "（已移入 \(selectedFileCount) 个文件）" : ""
+            }.value
+
+            await MainActor.run {
+                switch outcome {
+                case .success:
+                    let bodySuffix = shouldMove ? "（已移入 \(fileCount) 个文件）" : ""
                     AppNotification.send(title: "文件夹已创建", body: name + bodySuffix)
                     // 注意：不在这里释放锁也不重置 isCreating
                     // 因为窗口 0.6s 后才关，这期间用户再按回车会再次触发 create()
@@ -437,9 +438,7 @@ struct DateFolderPopover: View {
                         isCreating = false
                         DateFolderEngine.releaseCreateLock()
                     }
-                }
-            } catch {
-                await MainActor.run {
+                case .failure(let error):
                     errorMessage = error.localizedDescription
                     showError = true
                     isCreating = false

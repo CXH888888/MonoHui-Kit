@@ -6,13 +6,16 @@ extension QuickRenameBatchPopover {
     // MARK: - 预览区
 
     var previewArea: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // 每帧只算一次快照（O(n) 解析），行视图直接读结果，不再逐行全量扫描
+        let snapshot = makePreviewSnapshot()
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("更名预览")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.appleSoft)
                 Spacer()
-                if hasDuplicates {
+                if snapshot.hasDuplicates {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9, weight: .regular))
@@ -29,9 +32,9 @@ extension QuickRenameBatchPopover {
 
             // 默认 3 行 + 2 个行间距；超出后内部滚动（AppKit 通知驱动渐变与细滚动条）
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 6) {
-                    ForEach(Array(files.enumerated()), id: \.offset) { idx, _ in
-                        previewRow(idx: idx)
+                LazyVStack(spacing: 6) {
+                    ForEach(snapshot.rows) { row in
+                        previewRow(row: row)
                     }
                 }
                 .background(
@@ -85,9 +88,8 @@ extension QuickRenameBatchPopover {
     }
 
     @ViewBuilder
-    private func previewRow(idx: Int) -> some View {
-        let suffixes = duplicateSuffixes
-        let dupSuffix = idx < suffixes.count ? suffixes[idx] : nil
+    private func previewRow(row: BatchPreviewRow) -> some View {
+        let idx = row.id
 
         VStack(alignment: .leading, spacing: 4) {
             // 第一行：序号 + 原始文件名（删除线）+ 更改后完整文件名（右对齐）
@@ -98,7 +100,7 @@ extension QuickRenameBatchPopover {
                     .frame(width: 18, height: 18)
                     .background(Color.appleSurface3)
                     .clipShape(Circle())
-                Text(originalFullName(fileIdx: idx))
+                Text(row.originalName)
                     .font(.system(size: 11, weight: .regular, design: .monospaced))
                     .foregroundStyle(Color.appleMuted.opacity(0.6))
                     .strikethrough()
@@ -106,7 +108,7 @@ extension QuickRenameBatchPopover {
                     .truncationMode(.middle)
                     .frame(maxWidth: 220, alignment: .leading)
                 Spacer(minLength: 8)
-                Text(fullNewName(fileIdx: idx))
+                Text(row.fullNewName)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.appleBlue)
                     .lineLimit(1)
@@ -117,30 +119,22 @@ extension QuickRenameBatchPopover {
 
             // 第二行：新文件名标签组（左上对齐）
             HStack(spacing: 3) {
-                // 先算出实际可见（有值）的字段，+ 只出现在非首个可见字段之前，避免行首孤儿 +
-                let visibleKeys = fieldConfigs
-                    .filter { !fieldValue(fileIdx: idx, key: $0.key).isEmpty }
-                    .map(\.key)
-                ForEach(Array(fieldConfigs.enumerated()), id: \.element.key) { _, config in
-                    let val = fieldValue(fileIdx: idx, key: config.key)
-                    // 没值的字段不显示
-                    if !val.isEmpty {
-                        // 分隔符：仅当前面已有可见字段时显示
-                        if visibleKeys.first != config.key {
-                            Text("+")
-                                .font(.system(size: 10, weight: .regular))
-                                .foregroundStyle(Color.appleMuted.opacity(0.4))
-                        }
-                        // 标签或编辑框
-                        if editingTag == EditingTag(fileIdx: idx, fieldKey: config.key) {
-                            batchTagEditField(fileIdx: idx, fieldKey: config.key, currentVal: val)
-                        } else {
-                            batchTagLabel(fileIdx: idx, fieldKey: config.key, value: val)
-                        }
+                // 快照里只保留有值的字段，+ 只出现在非首个可见字段之前，避免行首孤儿 +
+                ForEach(Array(row.fields.enumerated()), id: \.offset) { fieldIdx, field in
+                    if fieldIdx > 0 {
+                        Text("+")
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(Color.appleMuted.opacity(0.4))
+                    }
+                    // 标签或编辑框
+                    if editingTag == EditingTag(fileIdx: idx, fieldKey: field.key) {
+                        batchTagEditField(fileIdx: idx, fieldKey: field.key, currentVal: field.value)
+                    } else {
+                        batchTagLabel(fileIdx: idx, fieldKey: field.key, value: field.value)
                     }
                 }
                 // 重名后缀：重名组内所有文件（含第 1 个）都显示序号，样式与其他小标签同款
-                if let suffix = dupSuffix {
+                if let suffix = row.dupSuffix {
                     Text("\(suffix)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color.orange)
@@ -153,9 +147,8 @@ extension QuickRenameBatchPopover {
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 // 扩展名
-                let ext = extForFile(fileIdx: idx)
-                if !ext.isEmpty {
-                    Text(".\(ext)")
+                if !row.ext.isEmpty {
+                    Text(".\(row.ext)")
                         .font(.system(size: 11, weight: .regular, design: .monospaced))
                         .foregroundStyle(Color.appleMuted)
                 }

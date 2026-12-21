@@ -44,7 +44,8 @@ enum InputNormalizer {
     }
 
     /// 为编码器准备可读输入。无法转换时抛出明确原因。
-    static func prepare(url: URL, target: CompressionFormat) throws -> PreparedInput {
+    /// 异步等待 sips 退出，避免阻塞 actor（否则 4 路并发压缩在归一化阶段会被串行化）。
+    static func prepare(url: URL, target: CompressionFormat) async throws -> PreparedInput {
         let ext = url.pathExtension.lowercased()
 
         if canEncodeDirectly(sourceExtension: ext, target: target) {
@@ -64,24 +65,19 @@ enum InputNormalizer {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
         proc.arguments = ["-s", "format", intermediate, url.path, "--out", tempURL.path]
 
-        let stderr = Pipe()
-        proc.standardError = stderr
-        proc.standardOutput = Pipe()
-
+        let result: ProcessRunner.Result
         do {
-            try proc.run()
-            proc.waitUntilExit()
+            result = try await ProcessRunner.run(proc)
         } catch {
             try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
             throw CompressionEngine.CompressionError.decodeFailed(error.localizedDescription)
         }
 
-        guard proc.terminationStatus == 0,
+        guard result.status == 0,
               FileManager.default.fileExists(atPath: tempURL.path) else {
-            let text = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
-            throw CompressionEngine.CompressionError.decodeFailed(text.isEmpty ? "系统无法解码该文件" : text)
+            throw CompressionEngine.CompressionError.decodeFailed(
+                result.stderr.isEmpty ? "系统无法解码该文件" : result.stderr)
         }
 
         return PreparedInput(url: tempURL, isTemporary: true)
@@ -101,7 +97,7 @@ enum InputNormalizer {
     }
 
     /// 用 sips 重编码（HEIC 保持原格式、TIFF 转 LZW）
-    static func sipsReencode(url: URL, format: String, formatOptions: String, outputURL: URL) throws {
+    static func sipsReencode(url: URL, format: String, formatOptions: String, outputURL: URL) async throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
         proc.arguments = [
@@ -109,22 +105,18 @@ enum InputNormalizer {
             "-s", "formatOptions", formatOptions,
             url.path, "--out", outputURL.path
         ]
-        let stderr = Pipe()
-        proc.standardError = stderr
-        proc.standardOutput = Pipe()
 
+        let result: ProcessRunner.Result
         do {
-            try proc.run()
-            proc.waitUntilExit()
+            result = try await ProcessRunner.run(proc)
         } catch {
             throw CompressionEngine.CompressionError.decodeFailed(error.localizedDescription)
         }
 
-        guard proc.terminationStatus == 0,
+        guard result.status == 0,
               FileManager.default.fileExists(atPath: outputURL.path) else {
-            let text = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw CompressionEngine.CompressionError.decodeFailed(text.isEmpty ? "系统无法重编码该文件" : text)
+            throw CompressionEngine.CompressionError.decodeFailed(
+                result.stderr.isEmpty ? "系统无法重编码该文件" : result.stderr)
         }
     }
 

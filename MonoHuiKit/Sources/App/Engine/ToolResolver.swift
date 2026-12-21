@@ -124,7 +124,9 @@ func buildLosslessProcess(input: String, output: String) -> Process {
 }
 }
 
-private func pngQualityArg(_ q: QualityLevel) -> String {
+/// pngquant 质量区间（min-max）。PaletteRiskDetector 的缩略图预检也复用同一份映射，
+/// 保证「预演参数」与「正式压缩参数」永远一致。
+func pngQualityArg(_ q: QualityLevel) -> String {
     // pngquant --quality=min-max 中 min 为质量下限：min 越高色板越大、越保色。
     // 区间与 QualityLevel.displayName 的标称值对齐（例如「中（75）」→ 65-80）。
     // 注意：若某张图即使 256 色也达不到 min，pngquant 会跳过该文件（无输出），
@@ -150,7 +152,7 @@ private func jpegQualityValue(_ q: QualityLevel) -> Int {
     }
 }
 
-private func gifColorCount(_ q: QualityLevel) -> Int {
+func gifColorCount(_ q: QualityLevel) -> Int {
     // GIF 调色板上限 256 色，中档从 128 提到 192，减少减色造成的色偏
     switch q {
     case .lossless: return 256
